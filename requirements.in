@@ -1,0 +1,8 @@
+# Direct runtime dependencies. Edit this file, then regenerate the lock:
+#   uv pip compile requirements.in --universal --python-version 3.12 --generate-hashes -o requirements.txt
+fastapi==0.168.0
+uvicorn==0.56.0
+SQLAlchemy==2.1.10
+psycopg[binary]==3.3.10
+prometheus-client==0.26.0
+pydantic==2.14.4
