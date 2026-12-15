@@ -100,7 +100,12 @@ Outputs: `name`, `endpoint`, `kubeconfig_path`, `context_name`, credentials
 `app_namespace`, `monitoring_namespace`, `api_endpoint`, and `next_steps`
 (the exact commands to load the image and deploy).
 
-**State.** Local backend, documented: `infra/terraform.tfstate` (git-ignored,
+**Workspaces.** One Terraform workspace per environment (separate states);
+a `terraform_data` precondition requires `terraform.workspace == var.environment`,
+so applying `staging` can never replace the `local` cluster on the same machine.
+CI runs `terraform workspace select -or-create staging`.
+
+**State.** Local backend, documented: `infra/terraform.tfstate.d/<env>/` (git-ignored,
 already covered by `.gitignore`). In CI, apply and destroy run in the same job,
 so the state lives and dies with the runner. The README explains why (no
 budget, ephemeral environments) and how to move to a remote backend
