@@ -241,6 +241,21 @@ The workspace must match `environment`: a precondition stops `plan` /
 `apply` otherwise. This prevents applying `staging` on top of the `local`
 state, which would destroy the local cluster to replace it.
 
+**Changing the cluster itself** (`worker_count`, `node_image`): kind cannot
+resize a cluster, so Terraform replaces it. The `kubernetes` provider is
+configured from that same cluster, and while it is being replaced Terraform
+can no longer read the namespaces (`Failed to read namespace`), even for a
+`destroy`. Recreate the environment in two steps:
+
+```bash
+terraform -chdir=infra destroy -refresh=false -var environment=local
+terraform -chdir=infra apply -var environment=local -var worker_count=3
+```
+
+If the cluster was deleted outside Terraform (`kind delete cluster`, Docker
+reset), the state points at a cluster that no longer exists: delete that
+environment's state, `infra/terraform.tfstate.d/local/`, then `apply` again.
+
 ### State
 
 The state uses the **local backend**, on purpose: every environment is a
@@ -271,7 +286,10 @@ throwaway kind cluster on one machine, so there is nothing to share or lock.
 Every pull request and every push to `develop` gets its own environment in
 the `deploy` job: `terraform apply -var environment=staging` on the runner,
 deploy the image built for that commit, smoke tests, then
-`terraform destroy`, which runs even when a step failed. The `terraform` job
+`terraform destroy`, which runs even when a step failed. The destroy plan is
+saved without being printed, then applied: the kind provider does not mark
+the cluster's client key as sensitive, and a printed plan would put it in the
+public job log. The `terraform` job
 (`fmt -check`, `validate`, `plan`) must pass before, so unvalidated
 infrastructure code is never applied. Each PR gets its own environment, and
 a new push to the PR cancels the previous one.
