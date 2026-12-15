@@ -5,7 +5,7 @@
 #
 #   overlay       local | staging   (directory under k8s/overlays/)
 #   image         full image reference, tagged by commit SHA
-#                 e.g. ghcr.io/owner/repo:<sha> or tasks-api:<short-sha>
+#                 e.g. ghcr.io/owner/repo/tasks-api:<sha> or tasks-api:<short-sha>
 #   change-cause  recorded on the rollout (kubectl rollout history)
 #
 # kubectl has no `kustomize edit`, so the per-deploy values (image, version

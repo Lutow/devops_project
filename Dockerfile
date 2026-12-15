@@ -42,7 +42,10 @@ RUN python -m compileall -q /app/app
 # Not a secret; never pass credentials as build args (they stay in history).
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION}
+# image.source links the GHCR package to this repository, which grants the
+# repo's workflow token write access to it.
 LABEL org.opencontainers.image.title="tasks-api" \
+      org.opencontainers.image.source="https://github.com/Lutow/devops_project" \
       org.opencontainers.image.revision="${APP_VERSION}"
 
 USER 10001:10001
