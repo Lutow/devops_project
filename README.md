@@ -163,7 +163,7 @@ dependency-scan┘     (PR: image passed as an artifact)          (PR preview / 
   deployment fails before it can be merged. Manual runs on other branches
   build and scan only.
 - Image tags are immutable: the pipeline never overwrites an existing SHA tag.
-  Images live at `ghcr.io/<owner>/<repo>:<commit-sha>`.
+  Images live at `ghcr.io/<owner>/<repo>/tasks-api:<commit-sha>`.
 - All third-party actions are pinned to a commit SHA (mutable tags can be
   hijacked, cf. the March 2026 trivy-action compromise, CVE-2026-33634).
 

@@ -1,5 +1,5 @@
 # Local run:   cp .env.example .env && docker compose up --build
-# CI deploy:   API_IMAGE=ghcr.io/<owner>/<repo>:<sha> docker compose up -d --no-build --wait
+# CI deploy:   API_IMAGE=ghcr.io/<owner>/<repo>/tasks-api:<sha> docker compose up -d --no-build --wait
 services:
   db:
     # Pinned by version and digest for reproducible deployments.
