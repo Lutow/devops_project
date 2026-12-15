@@ -1,0 +1,135 @@
+# Recording rules and alerts for the Tasks API. Picked up by the Prometheus
+# Operator (monitoring/values/kube-prometheus-stack.yaml selects every rule).
+#
+# Keep `spec:` as the LAST key: scripts/check-monitoring.sh extracts the groups
+# below it to unit-test them with promtool (monitoring/alerts/tests/).
+#
+# SLOs (details and rationale in docs/observability.md)
+#   availability : 99.5 % of API requests are not 5xx, over 30 days
+#                  error budget = 0.5 %
+#   latency      : 95 % of API requests are answered within 500 ms, over 30 days
+#
+# "API requests" = everything except the probes (/health, /health/live) and the
+# Prometheus scrape (/metrics): Kubernetes' own traffic says nothing about what
+# users experience, and a failing readiness probe must not eat the error budget.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: tasks-api
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: tasks-api
+    app.kubernetes.io/part-of: tasks
+spec:
+  groups:
+    # ---------------------------------------------------------------- SLIs
+    - name: tasks-api.sli
+      rules:
+        - record: tasks_api:http_requests:rate5m
+          expr: sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics"}[5m]))
+
+        # Share of 5xx answers. `or vector(0)`: with traffic but no 5xx there is
+        # no 5xx series at all; without it the ratio would be absent, not 0.
+        - record: tasks_api:http_error_ratio:rate5m
+          expr: |
+            (sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics",status=~"5.."}[5m])) or vector(0))
+            / sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics"}[5m]))
+        - record: tasks_api:http_error_ratio:rate30m
+          expr: |
+            (sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics",status=~"5.."}[30m])) or vector(0))
+            / sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics"}[30m]))
+        - record: tasks_api:http_error_ratio:rate1h
+          expr: |
+            (sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics",status=~"5.."}[1h])) or vector(0))
+            / sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics"}[1h]))
+        - record: tasks_api:http_error_ratio:rate6h
+          expr: |
+            (sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics",status=~"5.."}[6h])) or vector(0))
+            / sum(rate(http_requests_total{job="tasks-api",path!~"/health.*|/metrics"}[6h]))
+
+        - record: tasks_api:http_request_duration_seconds:p95_5m
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(http_request_duration_seconds_bucket{job="tasks-api",path!~"/health.*|/metrics"}[5m])))
+
+        # Latency SLI: share of requests answered within 500 ms (le="0.5" is one
+        # of the histogram buckets declared in app/metrics.py).
+        - record: tasks_api:http_requests_under_500ms:ratio_rate5m
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="tasks-api",path!~"/health.*|/metrics",le="0.5"}[5m]))
+            / sum(rate(http_request_duration_seconds_count{job="tasks-api",path!~"/health.*|/metrics"}[5m]))
+
+    # -------------------------------------------------------------- alerts
+    # Symptoms users feel (errors, slowness, no service), not causes. Burn-rate
+    # alerts follow the multi-window method of the Google SRE Workbook: a long
+    # window proves the burn is sustained, a short one that it is still going on.
+    - name: tasks-api.alerts
+      rules:
+        # 14.4 x the budget rate (0.5 %) = 7.2 % errors: spends 2 % of the
+        # monthly budget in one hour. Page someone.
+        - alert: TasksAPIErrorBudgetFastBurn
+          expr: |
+            tasks_api:http_error_ratio:rate1h > (14.4 * 0.005)
+            and
+            tasks_api:http_error_ratio:rate5m > (14.4 * 0.005)
+          for: 2m
+          labels:
+            severity: critical
+            slo: availability
+          annotations:
+            summary: "Tasks API is burning its error budget 14x too fast"
+            description: "More than 7.2 % of API requests fail (5xx) over both the last 5 minutes and the last hour. At this rate the 30-day availability SLO (99.5 %) is exhausted in about two days."
+            runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#high-error-rate-5xx"
+
+        # 6 x the budget rate = 3 % errors: a slow leak that would exhaust the
+        # budget in five days. Open a ticket, no page.
+        - alert: TasksAPIErrorBudgetSlowBurn
+          expr: |
+            tasks_api:http_error_ratio:rate6h > (6 * 0.005)
+            and
+            tasks_api:http_error_ratio:rate30m > (6 * 0.005)
+          for: 15m
+          labels:
+            severity: warning
+            slo: availability
+          annotations:
+            summary: "Tasks API is slowly burning its error budget"
+            description: "More than 3 % of API requests fail (5xx) over both the last 30 minutes and the last 6 hours. At this rate the 30-day availability SLO (99.5 %) is exhausted in about five days."
+            runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#high-error-rate-5xx"
+
+        - alert: TasksAPIHighLatency
+          expr: tasks_api:http_request_duration_seconds:p95_5m > 0.5
+          for: 5m
+          labels:
+            severity: warning
+            slo: latency
+          annotations:
+            summary: "Tasks API p95 latency is above 500 ms"
+            description: "The 95th percentile of API request latency has been above 500 ms for 5 minutes (probes and /metrics excluded)."
+            runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#high-latency"
+
+        # Requests that never reach a pod leave no trace in the app's own
+        # metrics (no Ready endpoint = nothing to count), so total outage is
+        # detected from the Deployment, with kube-state-metrics.
+        - alert: TasksAPIUnavailable
+          expr: max by (namespace, deployment) (kube_deployment_status_replicas_available{deployment="tasks-api"}) == 0
+          for: 1m
+          labels:
+            severity: critical
+            slo: availability
+          annotations:
+            summary: "Tasks API has no available replica in {{ $labels.namespace }}"
+            description: "The tasks-api Deployment in {{ $labels.namespace }} has had zero available (Ready) replicas for 1 minute: every request fails. The readiness probe checks the database, so a database outage ends up here."
+            runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#api-unavailable"
+
+        # Leading indicator of the previous alert. max: only when EVERY pod has
+        # lost the database (one pod with a local network problem is not it).
+        - alert: TasksDatabaseUnreachable
+          expr: max by (namespace) (app_database_up{job="tasks-api"}) == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Tasks API cannot reach its database in {{ $labels.namespace }}"
+            description: "Every tasks-api pod in {{ $labels.namespace }} reports app_database_up = 0 for 2 minutes (probes fail with 503, readiness will take the pods out of the Service)."
+            runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#database-unreachable"
