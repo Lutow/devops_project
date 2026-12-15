@@ -9,3 +9,15 @@ namespace: monitoring
 resources:
   - alerts/tasks-api-rules.yaml
   - servicemonitor/tasks-api.yaml
+
+# Grafana's dashboard sidecar loads every ConfigMap labelled grafana_dashboard=1.
+# Stable name (no hash suffix): the dashboard updates in place, no leftovers.
+configMapGenerator:
+  - name: dashboard-tasks-api
+    files:
+      - tasks-api.json=dashboards/tasks-api.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"
+        app.kubernetes.io/part-of: tasks
