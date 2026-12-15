@@ -8,4 +8,7 @@ labels:
       app.kubernetes.io/part-of: tasks
     includeSelectors: true
 
-resources: []
+resources:
+  - api-configmap.yaml
+  - postgres-service.yaml
+  - postgres-statefulset.yaml
