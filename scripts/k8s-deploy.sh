@@ -29,11 +29,19 @@ case "$overlay" in
   *) echo "error: unknown overlay '$overlay'" >&2; usage ;;
 esac
 
-[[ -n "$image" && "$image" == *:* ]] || {
+[[ "$image" != *@* ]] || {
+  echo "error: digest references are not supported, use the commit SHA tag: '$image'" >&2
+  exit 1
+}
+# The tag is after the last ':' of the last path segment
+# (a ':' before a '/' is a registry port, e.g. localhost:5000/tasks-api).
+name="${image##*/}"
+version="${name##*:}"
+[[ "$name" == *:* && -n "$version" ]] || {
   echo "error: image must carry an explicit tag (commit SHA): '$image'" >&2
   exit 1
 }
-[[ "${image##*:}" != "latest" ]] || {
+[[ "$version" != "latest" ]] || {
   echo "error: refusing to deploy a ':latest' image, use the commit SHA" >&2
   exit 1
 }
@@ -42,12 +50,13 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 overlay_dir="$repo_root/k8s/overlays/$overlay"
 
 [[ -f "$overlay_dir/secrets.env" ]] || {
-  echo "error: $overlay_dir/secrets.env is missing." >&2
-  echo "       Copy k8s/overlays/local/secrets.env.example and set a password." >&2
+  echo "error: k8s/overlays/$overlay/secrets.env is missing (git-ignored, never committed)." >&2
+  echo "       Create it from k8s/overlays/local/secrets.env.example:" >&2
+  echo "       cp k8s/overlays/local/secrets.env.example k8s/overlays/$overlay/secrets.env" >&2
+  echo "       then set POSTGRES_PASSWORD (URL-safe, e.g. openssl rand -hex 16)." >&2
   exit 1
 }
 
-version="${image##*:}"
 # Label values: max 63 chars of [A-Za-z0-9._-].
 version_label="$(printf '%s' "$version" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-63)"
 # Escape for a double-quoted YAML string.
