@@ -77,9 +77,10 @@ ruff check . && ruff format --check .
 pytest                      # unit tests on in-memory SQLite, coverage gate 80 %
 ```
 
-Optional Postgres integration tests (concurrent startup of several replicas)
-run when `TEST_POSTGRES_URL` points at a **throwaway** database (its tables
-are dropped), e.g. the kind one through `kubectl -n tasks-local port-forward
+Postgres integration tests (concurrent startup of several replicas) run in CI
+against a Postgres service container. Locally they are skipped unless
+`TEST_POSTGRES_URL` points at a **throwaway** database (its tables are
+dropped), e.g. the kind one through `kubectl -n tasks-local port-forward
 pod/postgres-0 5433:5432`:
 
 ```bash
@@ -150,7 +151,7 @@ dependency-scan┘                                               (develop only)
 | Job | What | Fails the pipeline when |
 |-----|------|-------------------------|
 | `lint` | Ruff lint (incl. bandit security rules) + format check | any finding |
-| `test` | Pytest + coverage | a test fails or coverage < 80 % |
+| `test` | Pytest + coverage, with a Postgres service container for the integration tests | a test fails or coverage < 80 % |
 | `dependency-scan` | Trivy fs: dependencies, secrets, Dockerfile and Kubernetes manifest misconfig | a CRITICAL finding with a fix available |
 | `image` | Build image, Trivy image scan, push to GHCR tagged with the full commit SHA | a CRITICAL finding with a fix available |
 | `deploy-staging` | Create a kind cluster, load the SHA image, `scripts/k8s-deploy.sh staging`, `scripts/smoke-test.sh` | rollout not complete in 180 s or a smoke test fails |
@@ -252,10 +253,27 @@ kubectl -n tasks-local exec -it postgres-0 -- psql -U app -d tasks
 ```
 
 **Changing the database password**: Postgres reads `POSTGRES_PASSWORD` only
-when it initializes an empty volume. After changing `secrets.env`, either
-change it in the database too (`ALTER USER app PASSWORD '...'` via `psql`)
-before redeploying, or, if the data can be thrown away, delete the
-StatefulSet and its volume and redeploy:
+when it initializes an empty volume; after that the password lives in the
+database. A new value in `secrets.env` gives a new Secret (`tasks-db-<hash>`),
+so the next deploy restarts `postgres-0` too: a short outage of the whole
+app (API pods are NotReady until the database is back).
+
+To keep the data, change it in the database, then redeploy right away
+(between the two steps, running API pods cannot open *new* connections):
+
+```bash
+kubectl -n tasks-local exec postgres-0 -- psql -U app -d tasks -c "ALTER USER app PASSWORD '<new password>'"
+# set the same value in k8s/overlays/local/secrets.env, then
+scripts/k8s-deploy.sh local tasks-api:$sha "password rotation"
+```
+
+If you redeploy *without* the `ALTER USER`: the new API pod cannot
+authenticate and crash-loops, the old pods keep serving (`maxUnavailable: 0`)
+and the script fails after the 180 s rollout timeout. Nothing is lost: run
+the `ALTER USER` then, and the rollout completes by itself.
+
+If the data can be thrown away, delete the StatefulSet and its volume
+instead and redeploy:
 
 ```bash
 kubectl -n tasks-local delete statefulset postgres
