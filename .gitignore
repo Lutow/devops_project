@@ -72,3 +72,7 @@ k8s/overlays/*/deploy-patch.yaml
 
 # --- Terraform kubeconfigs written per environment (infra/) ---
 infra/kubeconfig-*.yaml
+
+# --- Personal notes and the course subject (not part of the deliverable) ---
+Notes_perso.md
+project.pdf
