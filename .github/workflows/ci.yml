@@ -18,6 +18,13 @@ on:
 permissions:
   contents: read
 
+# GitHub's default shell is `bash -e {0}`, which ignores failures on the left of
+# a pipe (`terraform plan | tee plan.txt` would stay green). An explicit
+# `shell: bash` runs `bash --noprofile --norc -eo pipefail {0}`.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -332,14 +339,17 @@ jobs:
       # Side-load into the node: the cluster needs no registry credentials and
       # the pod runs the exact SHA-tagged image. `kind load` can fail with
       # Docker's containerd image store ("content digest not found"); fall back
-      # to importing a single-platform export.
+      # to importing a single-platform export on every node (the app pods run
+      # on the workers, not on the control plane).
       - name: Load SHA image into the cluster
         run: |
           if ! kind load docker-image "$API_IMAGE" --name "$CLUSTER"; then
             echo "::warning::kind load failed, importing the image with ctr"
-            docker save --platform linux/amd64 "$API_IMAGE" \
-              | docker exec -i "$CLUSTER-control-plane" \
-                  ctr -n k8s.io images import --digests --snapshotter=overlayfs -
+            for node in $(kind get nodes --name "$CLUSTER"); do
+              docker save --platform linux/amd64 "$API_IMAGE" \
+                | docker exec -i "$node" \
+                    ctr -n k8s.io images import --digests --snapshotter=overlayfs -
+            done
           fi
 
       - name: Generate throwaway DB credentials
@@ -381,6 +391,13 @@ jobs:
           kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/part-of=tasks \
             --all-containers --prefix --tail=200 || true
 
+      # Plain `terraform destroy` prints the plan, and the kind provider does not
+      # mark the cluster's client key as sensitive: it would end up in the public
+      # job log. Save the destroy plan silently, then apply it (apply of a saved
+      # plan does not print it again).
       - name: Destroy ephemeral environment (terraform destroy)
         if: always()
-        run: terraform -chdir=infra destroy -input=false -auto-approve -var environment=staging
+        run: |
+          terraform -chdir=infra plan -destroy -input=false -var environment=staging \
+            -out=destroy.tfplan > /dev/null
+          terraform -chdir=infra apply -input=false destroy.tfplan
