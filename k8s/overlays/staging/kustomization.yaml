@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Staging, deployed by CI (deploy-staging job) on every push to develop.
+# CI writes secrets.env with a random password before deploying.
+namespace: tasks-staging
+
+resources:
+  - ../../base
+
+secretGenerator:
+  - name: tasks-db
+    envs:
+      - secrets.env
+
+configMapGenerator:
+  - name: tasks-api-config
+    behavior: merge
+    literals:
+      - LOG_LEVEL=INFO
+
+patches:
+  # Per-deploy image, version label and change-cause (scripts/k8s-deploy.sh).
+  - path: deploy-patch.yaml

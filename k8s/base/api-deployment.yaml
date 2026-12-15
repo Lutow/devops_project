@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tasks-api
+  labels:
+    app.kubernetes.io/name: tasks-api
+    app.kubernetes.io/component: api
+spec:
+  replicas: 2
+  # Keeps the last 10 ReplicaSets: `kubectl rollout history` / `rollout undo`.
+  revisionHistoryLimit: 10
+  minReadySeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Zero downtime: start one new pod, wait until it is Ready, then stop
+      # one old pod. Capacity never drops below 2 replicas.
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tasks-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tasks-api
+        app.kubernetes.io/component: api
+      annotations:
+        # Scrape config for Prometheus (R6).
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # Matches the image's unprivileged user.
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          # Spread replicas over nodes when there are several (soft rule, so
+          # a single-node cluster still schedules both).
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: tasks-api
+      containers:
+        - name: api
+          # Placeholder: the real image (tagged by commit SHA) is set per
+          # deploy by scripts/k8s-deploy.sh (deploy-patch.yaml).
+          image: tasks-api
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: tasks-api-config
+                  key: LOG_LEVEL
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: tasks-api-config
+                  key: POSTGRES_DB
+            - name: POSTGRES_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: tasks-api-config
+                  key: POSTGRES_HOST
+            - name: POSTGRES_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: tasks-api-config
+                  key: POSTGRES_PORT
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: tasks-db
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tasks-db
+                  key: POSTGRES_PASSWORD
+            # Built from the variables above (must be declared after them):
+            # the password is stored in one place only, the Secret.
+            - name: DATABASE_URL
+              value: postgresql+psycopg://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+          # On termination, kube-proxy removes the pod from the Service while
+          # the container gets SIGTERM. Keep serving a few seconds so requests
+          # routed before the endpoint update don't hit a closed socket
+          # (measured: 2 failed / 11550 during a rollout without this).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          # Startup: the app waits up to ~20 s for the database before serving.
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          # Liveness does NOT check the database: a DB outage must not make
+          # Kubernetes restart healthy API processes.
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Readiness checks the database: a pod that cannot reach it is taken
+          # out of the Service until the DB is back.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

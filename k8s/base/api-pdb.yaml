@@ -1,0 +1,14 @@
+# Voluntary disruptions (node drain, cluster upgrade) keep at least one API
+# pod serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: tasks-api
+  labels:
+    app.kubernetes.io/name: tasks-api
+    app.kubernetes.io/component: api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tasks-api

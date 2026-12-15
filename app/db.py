@@ -13,6 +13,10 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Fail fast when the DB host does not answer (network partition), instead of
+# holding a worker thread for the OS TCP timeout (~2 min).
+DB_CONNECT_TIMEOUT_S = 3
+
 
 class Base(DeclarativeBase):
     pass
@@ -25,7 +29,13 @@ def build_engine(url: str) -> Engine:
             url, connect_args={"check_same_thread": False}, poolclass=StaticPool
         )
     # pool_pre_ping transparently replaces connections dropped by a DB restart.
-    return create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=5)
+    return create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=5,
+        connect_args={"connect_timeout": DB_CONNECT_TIMEOUT_S},
+    )
 
 
 engine = build_engine(settings.database_url)
@@ -58,8 +68,20 @@ def wait_for_db(retries: int, delay_s: float) -> None:
             time.sleep(delay_s)
 
 
-def init_db() -> None:
+SCHEMA_LOCK_ID = 7_310_001  # arbitrary, app-wide advisory lock key
+
+
+def init_db(bind: Engine | None = None) -> None:
+    """Create missing tables. Safe when several replicas start at once."""
     # Import models so they are registered on Base.metadata.
     from app import models  # noqa: F401
 
-    Base.metadata.create_all(bind=engine)
+    with (bind or engine).begin() as conn:
+        if conn.dialect.name == "postgresql":
+            # Replicas starting together would race on CREATE TABLE and the
+            # loser would crash (UniqueViolation). Serialize schema creation;
+            # the lock is released when this transaction commits.
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"), {"key": SCHEMA_LOCK_ID}
+            )
+        Base.metadata.create_all(bind=conn)
