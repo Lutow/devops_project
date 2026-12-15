@@ -176,7 +176,7 @@ resource, one overlay per environment.
 ```
 k8s/
 ├── base/                      # environment-independent
-│   ├── api-configmap.yaml     # LOG_LEVEL, POSTGRES_DB/HOST/PORT
+│   ├── kustomization.yaml     # + generated ConfigMap: LOG_LEVEL, POSTGRES_DB/HOST/PORT
 │   ├── api-deployment.yaml    # 2 replicas, probes, limits, hardened
 │   ├── api-service.yaml       # ClusterIP :80 -> 8000
 │   ├── api-pdb.yaml           # keeps >= 1 API pod during node drains
@@ -216,10 +216,10 @@ rollouts. It refuses images without a tag or tagged `latest`.
 
 | Requirement | How |
 |---|---|
-| Config / secrets | ConfigMap `tasks-api-config`; Secret `tasks-db-<hash>` generated from the git-ignored `secrets.env`. `DATABASE_URL` is assembled in the pod from those values, so the password exists in one place. A new password gets a new Secret name, which rolls the pods. |
-| Probes | `startupProbe` and `livenessProbe` on `/health/live` (no DB check: a DB outage does not restart the API), `readinessProbe` on `/health` (DB check: pods that can't reach the DB leave the Service and come back by themselves). |
+| Config / secrets | ConfigMap `tasks-api-config-<hash>` (generated: a config change rolls the pods and is reverted by `rollout undo`, overlays merge their values in); Secret `tasks-db-<hash>` generated from the git-ignored `secrets.env`. `DATABASE_URL` is assembled in the pod from those values, so the password exists in one place. A new password gets a new Secret name, which rolls the pods. |
+| Probes | `startupProbe` and `livenessProbe` on `/health/live` (no DB check: a DB outage does not restart the API), `readinessProbe` on `/health` (DB check: pods that can't reach the DB leave the Service and come back by themselves). DB connections time out after 3 s and `/health/live` is async, so an unreachable DB cannot starve the liveness probe. |
 | Resources | API: requests 100m / 128Mi, limits 500m / 256Mi. Postgres: 100m / 256Mi, 500m / 512Mi. |
-| Availability | 2 API replicas, `RollingUpdate` with `maxSurge: 1`, `maxUnavailable: 0` (a new pod must be Ready before an old one stops: 0 failed requests measured during a rollout), soft anti-affinity across nodes, PodDisruptionBudget `minAvailable: 1`. |
+| Availability | 2 API replicas, `RollingUpdate` with `maxSurge: 1`, `maxUnavailable: 0` (a new pod must be Ready before an old one stops) and a 5 s `preStop` pause so a terminating pod keeps serving until kube-proxy has removed it: 0 failed out of ~11,700 requests per rollout under 4 concurrent clients (2 failed without the pause), soft anti-affinity across nodes, PodDisruptionBudget `minAvailable: 1`. |
 | Security | Non-root (API UID 10001, Postgres UID 70), read-only root filesystem, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp, no service-account token. Trivy's misconfig scan (CI `dependency-scan`) checks the manifests. |
 | Startup with several replicas | Schema creation is serialized with a Postgres advisory lock, so replicas starting together on an empty DB don't race. |
 

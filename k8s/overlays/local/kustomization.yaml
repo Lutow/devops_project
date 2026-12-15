@@ -16,13 +16,12 @@ secretGenerator:
     envs:
       - secrets.env
 
+configMapGenerator:
+  - name: tasks-api-config
+    behavior: merge
+    literals:
+      - LOG_LEVEL=DEBUG
+
 patches:
-  - target:
-      kind: ConfigMap
-      name: tasks-api-config
-    patch: |-
-      - op: replace
-        path: /data/LOG_LEVEL
-        value: DEBUG
   # Per-deploy image, version label and change-cause (scripts/k8s-deploy.sh).
   - path: deploy-patch.yaml

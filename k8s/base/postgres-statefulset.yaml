@@ -55,14 +55,16 @@ spec:
             # Subdirectory: the volume root may contain lost+found.
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
+          # Probes go through a shell: kubelet only expands $(VAR) for env vars
+          # with a literal value, not for secretKeyRef/configMapKeyRef ones.
           readinessProbe:
             exec:
-              command: ["pg_isready", "-h", "127.0.0.1", "-U", "$(POSTGRES_USER)", "-d", "$(POSTGRES_DB)"]
+              command: ["sh", "-c", "exec pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
             periodSeconds: 5
             timeoutSeconds: 3
           livenessProbe:
             exec:
-              command: ["pg_isready", "-h", "127.0.0.1", "-U", "$(POSTGRES_USER)", "-d", "$(POSTGRES_DB)"]
+              command: ["sh", "-c", "exec pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
             initialDelaySeconds: 30
             periodSeconds: 10
             timeoutSeconds: 3
