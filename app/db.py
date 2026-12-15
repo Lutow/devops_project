@@ -13,6 +13,10 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Fail fast when the DB host does not answer (network partition), instead of
+# holding a worker thread for the OS TCP timeout (~2 min).
+DB_CONNECT_TIMEOUT_S = 3
+
 
 class Base(DeclarativeBase):
     pass
@@ -25,7 +29,13 @@ def build_engine(url: str) -> Engine:
             url, connect_args={"check_same_thread": False}, poolclass=StaticPool
         )
     # pool_pre_ping transparently replaces connections dropped by a DB restart.
-    return create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=5)
+    return create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=5,
+        connect_args={"connect_timeout": DB_CONNECT_TIMEOUT_S},
+    )
 
 
 engine = build_engine(settings.database_url)

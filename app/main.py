@@ -85,8 +85,12 @@ async def observe_requests(request: Request, call_next) -> Response:
 
 
 @app.get("/health/live", tags=["ops"])
-def liveness() -> dict:
-    """Process is up. Does not touch dependencies (for liveness probes)."""
+async def liveness() -> dict:
+    """Process is up. Does not touch dependencies (for liveness probes).
+
+    async: served on the event loop, never queued behind DB calls that may
+    have exhausted the thread pool.
+    """
     return {"status": "ok"}
 
 
