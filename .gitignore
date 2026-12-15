@@ -64,3 +64,7 @@ logs/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# --- Kubernetes (generated per deploy / local secrets) ---
+k8s/overlays/*/secrets.env
+k8s/overlays/*/deploy-patch.yaml

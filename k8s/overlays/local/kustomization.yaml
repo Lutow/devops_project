@@ -1,0 +1,26 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Local development on a kind cluster.
+#   cp secrets.env.example secrets.env   # then set a password
+#   scripts/k8s-deploy.sh local tasks-api:<short-sha> "<change-cause>"
+namespace: tasks-local
+
+resources:
+  - ../../base
+
+# POSTGRES_USER / POSTGRES_PASSWORD from a git-ignored file. The name gets a
+# content hash suffix, so changing it rolls the pods that use it.
+secretGenerator:
+  - name: tasks-db
+    envs:
+      - secrets.env
+
+patches:
+  - target:
+      kind: ConfigMap
+      name: tasks-api-config
+    patch: |-
+      - op: replace
+        path: /data/LOG_LEVEL
+        value: DEBUG
