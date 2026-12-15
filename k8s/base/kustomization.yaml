@@ -10,5 +10,8 @@ labels:
 
 resources:
   - api-configmap.yaml
+  - api-deployment.yaml
+  - api-service.yaml
+  - api-pdb.yaml
   - postgres-service.yaml
   - postgres-statefulset.yaml

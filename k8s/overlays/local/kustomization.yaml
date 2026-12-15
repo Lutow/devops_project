@@ -24,3 +24,5 @@ patches:
       - op: replace
         path: /data/LOG_LEVEL
         value: DEBUG
+  # Per-deploy image, version label and change-cause (scripts/k8s-deploy.sh).
+  - path: deploy-patch.yaml
