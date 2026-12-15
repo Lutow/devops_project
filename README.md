@@ -1,10 +1,47 @@
 # Tasks API — DevOps project
 
 A deliberately small REST API (FastAPI + PostgreSQL) used to practice the full
-DevOps toolchain: CI/CD, security scanning, containerization, deployment,
-monitoring and incident handling.
+DevOps toolchain: CI/CD, security scanning, containerization, deployment on
+Kubernetes, infrastructure as code, monitoring and incident handling. The
+application is simple on purpose: the project is about **operating** it. Every
+environment is a throwaway Kubernetes cluster (kind) on one machine, so the
+whole project is rebuilt from a clone with no cloud account and no cost
+([Quick start](#quick-start-rebuild-everything-from-scratch)).
+
+| Where to look | What |
+|---|---|
+| [Quick start](#quick-start-rebuild-everything-from-scratch) | prerequisites, run, deploy, destroy, from an empty machine |
+| [docs/architecture.md](docs/architecture.md) | architecture, environments, design decisions and their limits |
+| [docs/observability.md](docs/observability.md) | metrics, SLOs, alerts, dashboard, centralized logs and LogQL queries |
+| [docs/runbook.md](docs/runbook.md) | what to do for each alert |
+| [docs/incident-timeline.md](docs/incident-timeline.md), [docs/postmortem.md](docs/postmortem.md) | the real incident, timeline and blameless post-mortem |
+| [docs/contributions.md](docs/contributions.md), [docs/genai-usage.md](docs/genai-usage.md) | who did what, and the GenAI usage declaration |
 
 ## Architecture
+
+End to end, from a commit to a monitored deployment:
+
+```
+ developer ── push ──> feature/* ── PR + review ──> develop ── PR + review ──> main
+                                        │
+                                        ▼
+   GitHub Actions (.github/workflows/ci.yml)
+   lint · tests (80 % coverage) · Trivy (dependencies, Dockerfile, manifests, Terraform)
+   terraform fmt/validate/plan · alert-rule tests, dashboard and Helm chart checks
+                                        │ every check green
+                                        ▼
+   docker build ── Trivy image scan ──> GHCR  ghcr.io/<owner>/<repo>/tasks-api:<commit sha>
+                                        │ (pushed after merge only: immutable tag)
+                                        ▼
+   deploy job: terraform apply ──> kind cluster ──> kubectl apply -k ──> smoke tests ──> terraform destroy
+               (ephemeral: one per PR and per push to develop, always destroyed)
+
+   Same building blocks, by hand, on your machine:
+
+   terraform apply ──> kind cluster "tasks-local" ─┬─ namespace tasks-local: API ×2 + PostgreSQL
+   (infra/)            1 control plane, 2 workers  └─ namespace monitoring: Prometheus, Alertmanager,
+                                                      Grafana, Loki, Alloy   (scripts/monitoring-deploy.sh)
+```
 
 | Component | Tech | Role |
 |-----------|------|------|
@@ -32,6 +69,69 @@ and, next to it, in namespace `monitoring` (see [Monitoring](#monitoring)):
         │                          └────────> Grafana <──── Loki <── Alloy
         └──── stdout (JSON logs) ───────────────────────────────────┘
 ```
+
+## Quick start: rebuild everything from scratch
+
+**Prerequisites** (all free, no cloud account):
+
+| Tool | Version | Used for |
+|---|---|---|
+| Git, Bash, `openssl` | any (on Windows: Git for Windows, run the commands in **Git Bash**) | clone, scripts, password generation |
+| Docker | running, about 5 GB of RAM available to it | image build, kind nodes |
+| [Terraform](https://developer.hashicorp.com/terraform/install) | >= 1.17 | the cluster and its namespaces |
+| [kind](https://kind.sigs.k8s.io/) | 0.33 (tested) | `kind load` of the image into the cluster |
+| `kubectl` | any recent | deploy, inspect |
+| [Helm](https://helm.sh/docs/intro/install/) | 4.x (tested) | monitoring stack |
+| Python 3.12 | optional | only to run the tests ([Develop & test](#develop--test)) |
+
+(`winget install Hashicorp.Terraform Kubernetes.kind Helm.Helm`, or `brew install terraform kind helm`.)
+
+```bash
+git clone https://github.com/Lutow/devops_project.git && cd devops_project
+
+# 1. Infrastructure: kind cluster, namespaces, quotas (about 1 min)
+terraform -chdir=infra init
+terraform -chdir=infra workspace select -or-create local     # the workspace is the environment
+terraform -chdir=infra apply
+export KUBECONFIG=$(terraform -chdir=infra output -raw kubeconfig_path)
+
+# 2. Database credentials (git-ignored, generated here, never committed)
+printf 'POSTGRES_USER=app\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > k8s/overlays/local/secrets.env
+
+# 3. Build the image and deploy the app (about 1 min)
+sha=$(git rev-parse --short HEAD)
+docker build --build-arg APP_VERSION=$sha -t tasks-api:$sha .
+kind load docker-image tasks-api:$sha --name tasks-local
+scripts/k8s-deploy.sh local tasks-api:$sha "$sha $(git log -1 --format=%s)"
+
+# 4. Check it works
+kubectl -n tasks-local port-forward svc/tasks-api 8000:80 &
+scripts/smoke-test.sh http://localhost:8000 $sha             # "Smoke tests passed"
+curl localhost:8000/docs                                      # OpenAPI UI
+
+# 5. Monitoring: Prometheus, Alertmanager, Grafana, Loki, Alloy (about 3 min)
+scripts/monitoring-deploy.sh                                  # prints how to open the UIs
+scripts/generate-traffic.sh http://localhost:8000 300 4       # something to look at
+```
+
+Give Prometheus about a minute after step 5 before its targets and rules show
+up. The Grafana password is printed by the script's last lines, and the
+dashboard is *Tasks API: service overview*.
+
+**Destroy** everything (cluster included, nothing is left on the machine):
+
+```bash
+terraform -chdir=infra destroy
+```
+
+This path was replayed from a fresh clone of `develop` on 2026-12-15 (the
+`staging` workspace, so as not to touch an existing `local` cluster): cluster in
+under a minute, app Ready and smoke tests green in about a minute, monitoring
+with 2 healthy `tasks-api` targets and 12 rules loaded in about three,
+`destroy` removing the 6 resources. Without Kubernetes, `docker compose up`
+runs the API and PostgreSQL ([Run locally](#run-locally)). Each step is
+detailed below: [Infrastructure](#infrastructure-terraform),
+[Deploy on Kubernetes](#deploy-on-kubernetes), [Monitoring](#monitoring).
 
 ## Endpoints
 
@@ -250,7 +350,7 @@ What `terraform apply` creates for an environment `<env>`:
 | Namespace `tasks-<env>` | the app's namespace (same as `k8s/overlays/<env>`), Pod Security Admission **`restricted`**: pods running as root, keeping capabilities or without seccomp are rejected |
 | ResourceQuota `tasks` | requests 2 CPU / 2Gi, limits 4 CPU / 4Gi, 20 pods, 5 PVCs, 10Gi storage: room for 2 API replicas, a rolling-update surge pod, Postgres and test pods |
 | LimitRange `defaults` | default requests 100m / 128Mi and limits 500m / 256Mi for containers that declare none |
-| Namespace `monitoring` | reserved for Prometheus / Grafana / Loki (R6), Pod Security `privileged` (node exporters need host access), warnings at `restricted` |
+| Namespace `monitoring` | where `scripts/monitoring-deploy.sh` installs Prometheus, Grafana, Loki and Alloy; Pod Security `privileged` (node exporters need host access), warnings at `restricted` |
 
 **Variables**
 
