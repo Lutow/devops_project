@@ -1,8 +1,10 @@
 name: CI/CD
 
 # Branching model: feature/* --PR--> develop --PR (merge commit)--> main
-#   PR into develop or main : lint, tests, scans, image build + scan (no push)
-#                             + deploy to an ephemeral kind cluster + smoke tests
+#   PR into develop or main : lint, tests, scans, terraform fmt/validate/plan,
+#                             image build + scan (no push)
+#                             + terraform apply (ephemeral kind cluster), deploy,
+#                               smoke tests, terraform destroy
 #   push to develop         : + push image :<sha> + deploy to staging (kind + Kustomize)
 #   push to main            : + push image :<sha> (production deploy: next iteration)
 on:
@@ -16,6 +18,13 @@ on:
 permissions:
   contents: read
 
+# GitHub's default shell is `bash -e {0}`, which ignores failures on the left of
+# a pipe (`terraform plan | tee plan.txt` would stay green). An explicit
+# `shell: bash` runs `bash --noprofile --norc -eo pipefail {0}`.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -23,6 +32,7 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
   TRIVY_VERSION: "v0.77.0"
+  TERRAFORM_VERSION: "1.17.3"
   PUBLISH: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
 
 jobs:
@@ -115,6 +125,48 @@ jobs:
           exit-code: "1"
         env:
           TRIVY_SKIP_DB_UPDATE: "true"
+
+  # ------------------------------------------------- infrastructure as code
+  # Static checks of infra/ and the plan of the staging environment. Needs no
+  # cluster: the plan only shows what the deploy job will create.
+  terraform:
+    name: Terraform fmt, validate & plan
+    runs-on: ubuntu-latest
+    # A job-level `defaults.run` replaces the workflow-level one instead of
+    # merging with it: `shell: bash` (pipefail) must be repeated here, or a
+    # failing `terraform plan | tee` would leave the step green.
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform init
+        run: |
+          terraform init -input=false
+          terraform workspace select -or-create staging
+
+      - name: terraform validate
+        run: terraform validate -no-color
+
+      - name: terraform plan (staging)
+        run: |
+          terraform plan -input=false -no-color | tee plan.txt
+          {
+            echo "### Terraform plan (staging)"
+            echo '```'
+            sed -n '/Terraform will perform/,$p' plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ------------------------------------------ image build, scan, push (by SHA)
   image:
@@ -216,16 +268,17 @@ jobs:
           echo "\`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
 
   # --------------------------------------------- deploy (PR preview / staging)
-  # Ephemeral Kubernetes environment: a kind cluster on the runner, deployed
-  # with the same Kustomize overlay and script as locally (k8s/overlays/staging,
-  # scripts/k8s-deploy.sh), then smoke-tested. The cluster disappears with the
-  # runner. R5 will create it with Terraform.
+  # Ephemeral environment: a kind cluster created by Terraform (infra/) on the
+  # runner, deployed with the same Kustomize overlay and script as locally
+  # (k8s/overlays/staging, scripts/k8s-deploy.sh), smoke-tested, then removed
+  # by terraform destroy, which runs even when a step fails.
   #   pull request : image from the `image` job artifact (never pushed) -> the
   #                  PR is deployed and tested before it can be merged
   #   develop      : image pulled from GHCR by its SHA tag -> staging
   deploy:
     name: Deploy to ${{ github.event_name == 'pull_request' && 'PR preview' || 'staging' }} (Kubernetes)
-    needs: image
+    # Never apply infrastructure code that failed fmt/validate/plan.
+    needs: [image, terraform]
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     environment:
@@ -243,13 +296,33 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Create kind cluster
+      # The environment itself comes from infra/ (Terraform): kind cluster
+      # tasks-staging + namespaces, Pod Security, quota. Destroyed at the end
+      # of the job, whatever happens.
+      - name: Install kind CLI (for kind load)
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           version: v0.33.0
-          node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-          cluster_name: staging
-          wait: 120s
+          install_only: true
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      # The workspace is the environment (infra/main.tf): no -var needed.
+      # Outputs are read into variables first: a failing $(...) inside echo
+      # would silently write an empty KUBECONFIG, an assignment stops the step.
+      - name: Create ephemeral environment (terraform apply)
+        id: apply
+        run: |
+          terraform -chdir=infra init -input=false
+          terraform -chdir=infra workspace select -or-create staging
+          terraform -chdir=infra apply -input=false -auto-approve
+          kubeconfig="$(terraform -chdir=infra output -raw kubeconfig_path)"
+          cluster="$(terraform -chdir=infra output -raw cluster_name)"
+          echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"
+          echo "CLUSTER=$cluster" >> "$GITHUB_ENV"
 
       - name: Get image from the build job (pull request)
         if: github.event_name == 'pull_request'
@@ -276,14 +349,17 @@ jobs:
       # Side-load into the node: the cluster needs no registry credentials and
       # the pod runs the exact SHA-tagged image. `kind load` can fail with
       # Docker's containerd image store ("content digest not found"); fall back
-      # to importing a single-platform export.
+      # to importing a single-platform export on every node (the app pods run
+      # on the workers, not on the control plane).
       - name: Load SHA image into the cluster
         run: |
-          if ! kind load docker-image "$API_IMAGE" --name staging; then
+          if ! kind load docker-image "$API_IMAGE" --name "$CLUSTER"; then
             echo "::warning::kind load failed, importing the image with ctr"
-            docker save --platform linux/amd64 "$API_IMAGE" \
-              | docker exec -i staging-control-plane \
-                  ctr -n k8s.io images import --digests --snapshotter=overlayfs -
+            for node in $(kind get nodes --name "$CLUSTER"); do
+              docker save --platform linux/amd64 "$API_IMAGE" \
+                | docker exec -i "$node" \
+                    ctr -n k8s.io images import --digests --snapshotter=overlayfs -
+            done
           fi
 
       - name: Generate throwaway DB credentials
@@ -324,3 +400,16 @@ jobs:
           kubectl -n "$NAMESPACE" describe pods || true
           kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/part-of=tasks \
             --all-containers --prefix --tail=200 || true
+
+      # Plain `terraform destroy` prints the plan, and the kind provider does not
+      # mark the cluster's client key as sensitive: it would end up in the public
+      # job log. Save the destroy plan silently, then apply it (apply of a saved
+      # plan does not print it again). Runs whenever apply started, even if it or
+      # a later step failed or the run was cancelled; skipped if apply never ran
+      # (nothing to destroy, and Terraform would not even be initialised).
+      - name: Destroy ephemeral environment (terraform destroy)
+        if: always() && steps.apply.outcome != 'skipped'
+        run: |
+          terraform -chdir=infra plan -destroy -input=false \
+            -out=destroy.tfplan > /dev/null
+          terraform -chdir=infra apply -input=false destroy.tfplan

@@ -1,2 +1,5 @@
 # Shell scripts must keep LF endings, even on Windows checkouts (autocrlf).
 *.sh text eol=lf
+# Terraform files: LF so `terraform fmt -check` behaves the same on Windows and in CI.
+*.tf text eol=lf
+*.hcl text eol=lf

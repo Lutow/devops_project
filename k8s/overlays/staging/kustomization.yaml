@@ -10,6 +10,12 @@ resources:
 
 secretGenerator:
   - name: tasks-db
+    # Same label as the base resources (the base labels do not reach the
+    # overlay generators): `delete ... -l app.kubernetes.io/part-of=tasks`
+    # removes it with the rest of the app.
+    options:
+      labels:
+        app.kubernetes.io/part-of: tasks
     envs:
       - secrets.env
 

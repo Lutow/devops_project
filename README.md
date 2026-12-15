@@ -137,12 +137,15 @@ commits so it never diverges from `develop`.
 ## CI/CD pipeline (`.github/workflows/ci.yml`)
 
 ```
-lint ──────────┐
-test ──────────┼──> image (build → Trivy scan → push :<sha>) ──> deploy
-dependency-scan┘     (PR: image passed as an artifact)          (PR preview / staging)
+lint ───────────┐
+test ───────────┤
+dependency-scan ┼──> image (build → Trivy scan → push :<sha>) ──┐
+                │     (PR: image passed as an artifact)          ├──> deploy
+terraform ──────┴────────────────────────────────────────────────┘   (PR preview / staging)
+(fmt, validate, plan)        terraform apply → deploy → smoke tests → terraform destroy
 ```
 
-| Event | lint / test / scans / image build+scan | push image `:<sha>` | deploy + smoke tests |
+| Event | lint / test / scans / terraform plan / image build+scan | push image `:<sha>` | ephemeral env: apply, deploy, smoke tests, destroy |
 |-------|:---:|:---:|:---:|
 | PR into `develop` or `main` | ✅ | | ✅ PR preview (image from artifact) |
 | push to `develop` (merged PR) | ✅ | ✅ | ✅ staging (image from GHCR) |
@@ -152,9 +155,10 @@ dependency-scan┘     (PR: image passed as an artifact)          (PR preview / 
 |-----|------|-------------------------|
 | `lint` | Ruff lint (incl. bandit security rules) + format check | any finding |
 | `test` | Pytest + coverage, with a Postgres service container for the integration tests | a test fails or coverage < 80 % |
-| `dependency-scan` | Trivy fs: dependencies, secrets, Dockerfile and Kubernetes manifest misconfig | a CRITICAL finding with a fix available |
+| `dependency-scan` | Trivy fs: dependencies, secrets, Dockerfile, Kubernetes and Terraform misconfig | a CRITICAL finding with a fix available |
+| `terraform` | `terraform fmt -check`, `init`, `validate`, `plan` of the staging environment (plan in the job summary) | unformatted code, invalid configuration or plan error |
 | `image` | Build image, Trivy image scan; push to GHCR tagged with the full commit SHA (develop/main) or export it as a 1-day artifact (PR) | a CRITICAL finding with a fix available |
-| `deploy` | Create a kind cluster, load the SHA image, `scripts/k8s-deploy.sh staging`, `scripts/smoke-test.sh` | rollout not complete in 180 s or a smoke test fails |
+| `deploy` | `terraform apply` (kind cluster + namespaces), load the SHA image, `scripts/k8s-deploy.sh staging`, `scripts/smoke-test.sh`, then **always** `terraform destroy` | apply fails, rollout not complete in 180 s or a smoke test fails |
 
 - HIGH and CRITICAL findings are always printed in the job log (non-blocking
   report step); only fixable CRITICAL findings block.
@@ -167,11 +171,134 @@ dependency-scan┘     (PR: image passed as an artifact)          (PR preview / 
 - All third-party actions are pinned to a commit SHA (mutable tags can be
   hijacked, cf. the March 2026 trivy-action compromise, CVE-2026-33634).
 
-**PR preview and staging** are ephemeral Kubernetes clusters (kind) on the
-GitHub runner, deployed with the same overlay and script as locally,
-smoke-tested, and gone with the runner. Each PR gets its own; a new push
-cancels the previous preview. The job summary shows the pods and the rollout
-history.
+**PR preview and staging** are ephemeral environments created by Terraform on
+the GitHub runner (see [Ephemeral environments in CI](#ephemeral-environments-in-ci)),
+deployed with the same overlay and script as locally, smoke-tested, then
+destroyed. The job summaries show the Terraform plan, the pods and the
+rollout history.
+
+## Infrastructure (Terraform)
+
+`infra/` provisions everything the app runs on: a **kind** cluster
+(Kubernetes in Docker, no cloud account and no cost) and the platform
+resources inside it. The app itself is deployed separately by
+`scripts/k8s-deploy.sh`: infrastructure and application have their own
+lifecycles.
+
+```
+infra/
+├── versions.tf            # Terraform >= 1.17, providers pinned, lock file committed
+├── providers.tf           # kind; kubernetes configured from the new cluster
+├── variables.tf
+├── main.tf                # workspace guard + modules
+├── outputs.tf
+└── modules/
+    ├── cluster/           # kind_cluster: 1 control plane + N workers, pinned node image
+    └── platform/          # namespaces, Pod Security, ResourceQuota, LimitRange
+```
+
+What `terraform apply` creates for an environment `<env>`:
+
+| Resource | Details |
+|---|---|
+| kind cluster `tasks-<env>` | 1 control plane + 2 workers (Kubernetes 1.37, image pinned by digest); kubeconfig written to `infra/kubeconfig-<env>.yaml` (git-ignored), `~/.kube/config` is not touched |
+| Namespace `tasks-<env>` | the app's namespace (same as `k8s/overlays/<env>`), Pod Security Admission **`restricted`**: pods running as root, keeping capabilities or without seccomp are rejected |
+| ResourceQuota `tasks` | requests 2 CPU / 2Gi, limits 4 CPU / 4Gi, 20 pods, 5 PVCs, 10Gi storage: room for 2 API replicas, a rolling-update surge pod, Postgres and test pods |
+| LimitRange `defaults` | default requests 100m / 128Mi and limits 500m / 256Mi for containers that declare none |
+| Namespace `monitoring` | reserved for Prometheus / Grafana / Loki (R6), Pod Security `privileged` (node exporters need host access), warnings at `restricted` |
+
+**Variables**
+
+| Name | Default | Description |
+|---|---|---|
+| `worker_count` | `2` | kind worker nodes (0–3) |
+| `node_image` | `kindest/node:v1.37.0@sha256:…` | Kubernetes version of the cluster |
+| `app_quota` | see above | ResourceQuota values (object, every field optional) |
+
+There is no `environment` variable: the environment is the Terraform
+workspace (`local` or `staging`), see below.
+
+**Outputs**: `cluster_name`, `kubeconfig_path`, `kube_context`,
+`api_endpoint`, `app_namespace`, `monitoring_namespace`, `next_steps` (the
+commands to build, load and deploy the app on that environment).
+
+### Create and destroy an environment
+
+**Prerequisites**: Docker, [Terraform](https://developer.hashicorp.com/terraform/install)
+>= 1.17 (`winget install Hashicorp.Terraform`, `brew install terraform`),
+`kubectl`, [kind](https://kind.sigs.k8s.io/) (for `kind load`).
+
+```bash
+cd infra
+terraform init
+terraform workspace select -or-create local   # the workspace is the environment
+terraform apply                               # ~1 min: cluster + namespaces + guardrails
+terraform output -raw next_steps
+cd ..
+
+terraform -chdir=infra destroy   # removes the cluster and everything in it
+```
+
+The workspace **is** the environment: it names the cluster
+(`tasks-<workspace>`), the namespace and the kubeconfig, and each workspace
+has its own state. Applying `staging` on top of the `local` state (which
+would replace the local cluster), or destroying one environment from
+another's state, cannot happen. Any workspace other than `local` or
+`staging` (`default` included) is refused at `plan` / `apply`.
+
+**Changing the cluster itself** (`worker_count`, `node_image`): kind cannot
+resize a cluster, so Terraform replaces it. The `kubernetes` provider is
+configured from that same cluster, and while it is being replaced Terraform
+can no longer read the namespaces (`Failed to read namespace`), even for a
+`destroy`. Recreate the environment in two steps:
+
+```bash
+terraform -chdir=infra destroy -refresh=false
+terraform -chdir=infra apply -var worker_count=3
+```
+
+If the cluster was deleted outside Terraform (`kind delete cluster`, Docker
+reset), the state points at a cluster that no longer exists: delete that
+environment's state, `infra/terraform.tfstate.d/local/`, then `apply` again.
+
+### State
+
+The state uses the **local backend**, on purpose: every environment is a
+throwaway kind cluster on one machine, so there is nothing to share or lock.
+
+- Locally, each workspace has its own state in
+  `infra/terraform.tfstate.d/<env>/` (git-ignored: a state can contain
+  credentials, here the cluster's client key).
+- In CI, `apply` and `destroy` run in the same job: the state lives and dies
+  with the runner.
+- For a long-lived, shared environment (a real cloud cluster), move it to a
+  remote backend with locking, e.g. S3 with native locking, GCS, AzureRM or
+  HCP Terraform, then `terraform init -migrate-state`:
+
+  ```hcl
+  terraform {
+    backend "s3" {
+      bucket       = "tasks-terraform-state"
+      key          = "tasks/terraform.tfstate"
+      region       = "eu-west-3"
+      use_lockfile = true
+    }
+  }
+  ```
+
+### Ephemeral environments in CI
+
+Every pull request and every push to `develop` gets its own environment in
+the `deploy` job: `terraform apply` in the `staging` workspace on the runner,
+deploy the image built for that commit, smoke tests, then `terraform destroy`,
+which runs as soon as `apply` has started, even when a step failed or the run
+was cancelled. The destroy plan is
+saved without being printed, then applied: the kind provider does not mark
+the cluster's client key as sensitive, and a printed plan would put it in the
+public job log. The `terraform` job
+(`fmt -check`, `validate`, `plan`) must pass before, so unvalidated
+infrastructure code is never applied. Each PR gets its own environment, and
+a new push to the PR cancels the previous one.
 
 ## Deploy on Kubernetes
 
@@ -192,24 +319,40 @@ k8s/
     └── staging/               # namespace tasks-staging (CI)
 ```
 
-**Prerequisites**: Docker, `kubectl`, [kind](https://kind.sigs.k8s.io/)
-(`winget install Kubernetes.kind`, `brew install kind`, or the release
-binary). On Windows run the scripts from Git Bash.
+**Prerequisites**: the cluster from [Infrastructure (Terraform)](#infrastructure-terraform),
+Docker, `kubectl`, [kind](https://kind.sigs.k8s.io/) (`winget install
+Kubernetes.kind`, `brew install kind`, or the release binary). On Windows run
+the commands from Git Bash.
 
 ### Deploy locally
 
 ```bash
-kind create cluster --name tasks
+# 1. infrastructure (once)
+terraform -chdir=infra init
+terraform -chdir=infra workspace select -or-create local
+terraform -chdir=infra apply
+export KUBECONFIG=$(terraform -chdir=infra output -raw kubeconfig_path)
+
+# 2. database credentials (once)
 cp k8s/overlays/local/secrets.env.example k8s/overlays/local/secrets.env
 # set POSTGRES_PASSWORD in secrets.env (URL-safe, e.g. `openssl rand -hex 16`)
 
+# 3. build, load and deploy the current commit
 sha=$(git rev-parse --short HEAD)
 docker build --build-arg APP_VERSION=$sha -t tasks-api:$sha .
-kind load docker-image tasks-api:$sha --name tasks
+kind load docker-image tasks-api:$sha --name tasks-local
 scripts/k8s-deploy.sh local tasks-api:$sha "$sha $(git log -1 --format=%s)"
 
 kubectl -n tasks-local port-forward svc/tasks-api 8000:80 &
 scripts/smoke-test.sh http://localhost:8000 $sha
+```
+
+The namespace enforces Pod Security `restricted`: a debug pod started with a
+plain `kubectl run` is rejected. Give it a compliant security context, e.g.
+
+```bash
+kubectl -n tasks-local run curl --rm -it --restart=Never --image=curlimages/curl:8.11.1 \
+  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":100,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"curl","image":"curlimages/curl:8.11.1","stdin":true,"tty":true,"command":["sh"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
 ```
 
 `scripts/k8s-deploy.sh <overlay> <image> <change-cause>` writes the per-deploy
@@ -288,8 +431,10 @@ scripts/k8s-deploy.sh local tasks-api:$sha "password rotation"
 ### Destroy
 
 ```bash
-kubectl delete namespace tasks-local        # the app and its data only
-kind delete cluster --name tasks            # the whole cluster
+# the app and its data only (namespace, quota and limits stay):
+kubectl -n tasks-local delete deploy,sts,svc,pdb,cm,secret,pvc -l app.kubernetes.io/part-of=tasks
+# the whole environment (cluster included):
+terraform -chdir=infra destroy
 ```
 
 ## Hybrid / multi-cloud
@@ -328,5 +473,6 @@ what depends on where it runs (`k8s/overlays/*`). Extending it:
 
 - [x] Multi-stage Dockerfile, pinned base images, hash-locked dependencies
 - [x] Kubernetes deployment (Kustomize, kind, CI staging)
+- [x] Infrastructure as Code (Terraform: kind cluster, namespaces, Pod Security, quotas; ephemeral environment per PR)
 - [ ] Prometheus + Grafana dashboards and alerts
 - [ ] Incident simulation and post-mortem

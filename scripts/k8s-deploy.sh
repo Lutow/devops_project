@@ -82,7 +82,9 @@ spec:
 EOF
 
 echo "==> Deploying $image to namespace $namespace (overlay: $overlay)"
-kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
+# The namespace belongs to Terraform (infra/: labels, Pod Security, quota).
+# Only create a bare one when deploying to a cluster made without Terraform.
+kubectl get namespace "$namespace" > /dev/null 2>&1 || kubectl create namespace "$namespace"
 kubectl apply -k "$overlay_dir"
 
 echo "==> Waiting for rollouts"
