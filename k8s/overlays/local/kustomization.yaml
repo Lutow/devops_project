@@ -1,0 +1,33 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Local development on a kind cluster.
+#   cp secrets.env.example secrets.env   # then set a password
+#   scripts/k8s-deploy.sh local tasks-api:<short-sha> "<change-cause>"
+namespace: tasks-local
+
+resources:
+  - ../../base
+
+# POSTGRES_USER / POSTGRES_PASSWORD from a git-ignored file. The name gets a
+# content hash suffix, so changing it rolls the pods that use it.
+secretGenerator:
+  - name: tasks-db
+    # Same label as the base resources (the base labels do not reach the
+    # overlay generators): `delete ... -l app.kubernetes.io/part-of=tasks`
+    # removes it with the rest of the app.
+    options:
+      labels:
+        app.kubernetes.io/part-of: tasks
+    envs:
+      - secrets.env
+
+configMapGenerator:
+  - name: tasks-api-config
+    behavior: merge
+    literals:
+      - LOG_LEVEL=DEBUG
+
+patches:
+  # Per-deploy image, version label and change-cause (scripts/k8s-deploy.sh).
+  - path: deploy-patch.yaml

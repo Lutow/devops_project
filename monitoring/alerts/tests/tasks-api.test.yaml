@@ -1,0 +1,275 @@
+# Unit tests of monitoring/alerts/tasks-api-rules.yaml (promtool test rules).
+# Run with scripts/check-monitoring.sh, which extracts the rule groups from the
+# PrometheusRule manifest into rules.yml next to a copy of this file.
+#
+# Series use "start+increase x count": one sample per minute, so `0+500x120`
+# is a counter growing by 500 requests every minute for two hours.
+# SLO behind the thresholds: 99.5 % availability, i.e. an error budget of 0.5 %
+#   fast burn = 14.4 x budget = 7.2 % errors (1h and 5m windows)
+#   slow burn =  6   x budget = 3.0 % errors (6h and 30m windows)
+
+rule_files:
+  - rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ------------------------------------------------------------ recording rules
+  - name: error ratio ignores probe and scrape traffic
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="200"}'
+        values: "0+500x30"
+      - series: 'http_requests_total{job="tasks-api",method="POST",path="/tasks",status="500"}'
+        values: "0+100x30"
+      # Readiness failures on /health must not count against the SLO.
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/health",status="503"}'
+        values: "0+1000x30"
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/metrics",status="200"}'
+        values: "0+1000x30"
+    promql_expr_test:
+      # 100 errors out of 600 API requests per minute.
+      - expr: round(tasks_api:http_error_ratio:rate5m, 0.001)
+        eval_time: 20m
+        exp_samples:
+          - labels: "{}"
+            value: 0.167
+      - expr: round(tasks_api:http_requests:rate5m, 0.001)
+        eval_time: 20m
+        exp_samples:
+          - labels: "{}"
+            value: 10
+
+  - name: error ratio is 0 (not absent) when there is traffic and no 5xx
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="200"}'
+        values: "0+60x30"
+    promql_expr_test:
+      - expr: tasks_api:http_error_ratio:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: "tasks_api:http_error_ratio:rate5m"
+            value: 0
+
+  # 0 requests / 0 requests = NaN, and NaN is never greater than a threshold:
+  # a quiet API raises no error-rate alert.
+  - name: error ratio is NaN without traffic and raises nothing
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="200"}'
+        values: "5x120"
+    promql_expr_test:
+      # NaN equals nothing, itself included: it passes no comparison at all.
+      - expr: tasks_api:http_error_ratio:rate5m >= 0
+        eval_time: 20m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: TasksAPIErrorBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: TasksAPIErrorBudgetSlowBurn
+        exp_alerts: []
+
+  # --------------------------------------------------------- error budget burn
+  - name: fast burn pages when 16 % of requests keep failing
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="200"}'
+        values: "0+500x120"
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="500"}'
+        values: "0+100x120"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TasksAPIErrorBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: TasksAPIErrorBudgetFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: availability
+            exp_annotations:
+              summary: "Tasks API is burning its error budget 14x too fast"
+              description: "More than 7.2 % of API requests fail (5xx) over both the last 5 minutes and the last hour. At this rate the 30-day availability SLO (99.5 %) is exhausted in about two days."
+              runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#high-error-rate-5xx"
+
+  # The long window is what keeps a 5-minute blip from paging someone: after a
+  # healthy hour, 5 minutes at 16 % errors move the 1h ratio to only ~1.4 %.
+  - name: a short error spike after a healthy hour does not page
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="200"}'
+        values: "0+500x120"
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="500"}'
+        values: "0x60 100 200 300 400 500 500x60"
+    alert_rule_test:
+      - eval_time: 66m
+        alertname: TasksAPIErrorBudgetFastBurn
+        exp_alerts: []
+
+  - name: a 1 % error rate alerts nobody
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="200"}'
+        values: "0+495x480"
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="500"}'
+        values: "0+5x480"
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: TasksAPIErrorBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 400m
+        alertname: TasksAPIErrorBudgetSlowBurn
+        exp_alerts: []
+
+  - name: slow burn warns on a steady 4 % error rate without paging
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="200"}'
+        values: "0+480x480"
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/tasks",status="500"}'
+        values: "0+20x480"
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: TasksAPIErrorBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 400m
+        alertname: TasksAPIErrorBudgetSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: availability
+            exp_annotations:
+              summary: "Tasks API is slowly burning its error budget"
+              description: "More than 3 % of API requests fail (5xx) over both the last 30 minutes and the last 6 hours. At this rate the 30-day availability SLO (99.5 %) is exhausted in about five days."
+              runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#high-error-rate-5xx"
+
+  - name: failing readiness probes alone do not burn the error budget
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/health",status="503"}'
+        values: "0+500x120"
+      - series: 'http_requests_total{job="tasks-api",method="GET",path="/health",status="200"}'
+        values: "0+10x120"
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: TasksAPIErrorBudgetFastBurn
+        exp_alerts: []
+
+  # ------------------------------------------------------------------- latency
+  - name: latency alert fires when p95 is above 500 ms
+    interval: 1m
+    input_series:
+      # 100 requests per minute: only 20 % answered within 500 ms, p95 ~ 1.75 s.
+      - series: 'http_request_duration_seconds_bucket{job="tasks-api",method="GET",path="/tasks",le="0.1"}'
+        values: "0+10x60"
+      - series: 'http_request_duration_seconds_bucket{job="tasks-api",method="GET",path="/tasks",le="0.5"}'
+        values: "0+20x60"
+      - series: 'http_request_duration_seconds_bucket{job="tasks-api",method="GET",path="/tasks",le="1"}'
+        values: "0+90x60"
+      - series: 'http_request_duration_seconds_bucket{job="tasks-api",method="GET",path="/tasks",le="2.5"}'
+        values: "0+100x60"
+      - series: 'http_request_duration_seconds_bucket{job="tasks-api",method="GET",path="/tasks",le="+Inf"}'
+        values: "0+100x60"
+      - series: 'http_request_duration_seconds_count{job="tasks-api",method="GET",path="/tasks"}'
+        values: "0+100x60"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: TasksAPIHighLatency
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TasksAPIHighLatency
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: latency
+            exp_annotations:
+              summary: "Tasks API p95 latency is above 500 ms"
+              description: "The 95th percentile of API request latency has been above 500 ms for 5 minutes (probes and /metrics excluded)."
+              runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#high-latency"
+    promql_expr_test:
+      - expr: round(tasks_api:http_requests_under_500ms:ratio_rate5m, 0.001)
+        eval_time: 20m
+        exp_samples:
+          - labels: "{}"
+            value: 0.2
+
+  - name: latency alert stays quiet when requests are fast
+    interval: 1m
+    input_series:
+      - series: 'http_request_duration_seconds_bucket{job="tasks-api",method="GET",path="/tasks",le="0.1"}'
+        values: "0+98x60"
+      - series: 'http_request_duration_seconds_bucket{job="tasks-api",method="GET",path="/tasks",le="0.5"}'
+        values: "0+100x60"
+      - series: 'http_request_duration_seconds_bucket{job="tasks-api",method="GET",path="/tasks",le="+Inf"}'
+        values: "0+100x60"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: TasksAPIHighLatency
+        exp_alerts: []
+
+  # -------------------------------------------------------------- availability
+  - name: unavailable when no API replica is available
+    interval: 1m
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="tasks-local",deployment="tasks-api"}'
+        values: "2 2 2 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: TasksAPIUnavailable
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: TasksAPIUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: availability
+              namespace: tasks-local
+              deployment: tasks-api
+            exp_annotations:
+              summary: "Tasks API has no available replica in tasks-local"
+              description: "The tasks-api Deployment in tasks-local has had zero available (Ready) replicas for 1 minute: every request fails. The readiness probe checks the database, so a database outage ends up here."
+              runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#api-unavailable"
+
+  - name: still available with one replica left
+    interval: 1m
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="tasks-local",deployment="tasks-api"}'
+        values: "2 2 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: TasksAPIUnavailable
+        exp_alerts: []
+
+  - name: database unreachable is reported by every replica
+    interval: 1m
+    input_series:
+      - series: 'app_database_up{job="tasks-api",namespace="tasks-local",pod="tasks-api-a"}'
+        values: "1 1 1 0 0 0 0 0"
+      - series: 'app_database_up{job="tasks-api",namespace="tasks-local",pod="tasks-api-b"}'
+        values: "1 1 1 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: TasksDatabaseUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: tasks-local
+            exp_annotations:
+              summary: "Tasks API cannot reach its database in tasks-local"
+              description: "Every tasks-api pod in tasks-local reports app_database_up = 0 for 2 minutes (probes fail with 503, readiness will take the pods out of the Service)."
+              runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#database-unreachable"
+
+  - name: a single pod losing the database is not an alert (the others still serve)
+    interval: 1m
+    input_series:
+      - series: 'app_database_up{job="tasks-api",namespace="tasks-local",pod="tasks-api-a"}'
+        values: "1 1 1 0 0 0 0 0"
+      - series: 'app_database_up{job="tasks-api",namespace="tasks-local",pod="tasks-api-b"}'
+        values: "1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: TasksDatabaseUnreachable
+        exp_alerts: []

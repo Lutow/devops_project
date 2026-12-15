@@ -42,6 +42,7 @@ data/
 .terraform/
 *.tfstate
 *.tfstate.*
+*.tfplan
 *.tfvars
 !*.tfvars.example
 crash.log
@@ -64,3 +65,14 @@ logs/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# --- Kubernetes (generated per deploy / local secrets) ---
+k8s/overlays/*/secrets.env
+k8s/overlays/*/deploy-patch.yaml
+
+# --- Terraform kubeconfigs written per environment (infra/) ---
+infra/kubeconfig-*.yaml
+
+# --- Personal notes and the course subject (not part of the deliverable) ---
+Notes_perso.md
+project.pdf

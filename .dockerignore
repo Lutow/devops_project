@@ -1,0 +1,7 @@
+# Allowlist: ignore everything, then add back only what the image needs.
+# New files (secrets, local data, notes...) are excluded by default.
+*
+!requirements.txt
+!app/
+app/**/__pycache__
+app/**/*.pyc

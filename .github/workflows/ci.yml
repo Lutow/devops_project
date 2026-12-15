@@ -1,0 +1,444 @@
+name: CI/CD
+
+# Branching model: feature/* --PR--> develop --PR (merge commit)--> main
+#   PR into develop or main : lint, tests, scans, terraform fmt/validate/plan,
+#                             monitoring rule tests, image build + scan (no push)
+#                             + terraform apply (ephemeral kind cluster), deploy,
+#                               smoke tests, terraform destroy
+#   push to develop         : + push image :<sha> + deploy to staging (kind + Kustomize)
+#   push to main            : + push image :<sha> (production deploy: next iteration)
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+
+# Least privilege by default; jobs that need more ask for it explicitly.
+permissions:
+  contents: read
+
+# GitHub's default shell is `bash -e {0}`, which ignores failures on the left of
+# a pipe (`terraform plan | tee plan.txt` would stay green). An explicit
+# `shell: bash` runs `bash --noprofile --norc -eo pipefail {0}`.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+  TRIVY_VERSION: "v0.77.0"
+  TERRAFORM_VERSION: "1.17.3"
+  # Same Prometheus as kube-prometheus-stack (promtool checks the alert rules);
+  # keep in sync with PROMTOOL_IMAGE in scripts/check-monitoring.sh.
+  PROMETHEUS_VERSION: "3.17.0"
+  PUBLISH: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
+
+jobs:
+  # ---------------------------------------------------------------- lint / SAST
+  lint:
+    name: Lint & static analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Ruff lint
+        run: ruff check --output-format=github .
+      - name: Ruff format check
+        run: ruff format --check .
+
+  # ---------------------------------------------------------------- unit tests
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    # Throwaway Postgres for tests/test_db_postgres.py (concurrent replica
+    # startup). Same pinned image as production; "trust" auth on a
+    # job-local container, so there is no password to manage.
+    services:
+      postgres:
+        image: postgres:17.12-alpine3.25@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+        env:
+          POSTGRES_USER: test
+          POSTGRES_DB: test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_POSTGRES_URL: postgresql+psycopg://test@localhost:5432/test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      # Fails on any test failure or if coverage drops below 80 % (pyproject.toml).
+      - name: Pytest
+        run: pytest --junitxml=junit.xml
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-report
+          path: junit.xml
+
+  # ---------------------------------------------------- dependency / repo scan
+  dependency-scan:
+    name: Dependency & config scan (Trivy fs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Report HIGH/CRITICAL findings (non-blocking)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          skip-dirs: .cache
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          format: table
+          exit-code: "0"
+      - name: Gate on CRITICAL findings
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          skip-dirs: .cache
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+        env:
+          TRIVY_SKIP_DB_UPDATE: "true"
+
+  # ------------------------------------------------- infrastructure as code
+  # Static checks of infra/ and the plan of the staging environment. Needs no
+  # cluster: the plan only shows what the deploy job will create.
+  terraform:
+    name: Terraform fmt, validate & plan
+    runs-on: ubuntu-latest
+    # A job-level `defaults.run` replaces the workflow-level one instead of
+    # merging with it: `shell: bash` (pipefail) must be repeated here, or a
+    # failing `terraform plan | tee` would leave the step green.
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform init
+        run: |
+          terraform init -input=false
+          terraform workspace select -or-create staging
+
+      - name: terraform validate
+        run: terraform validate -no-color
+
+      - name: terraform plan (staging)
+        run: |
+          terraform plan -input=false -no-color | tee plan.txt
+          {
+            echo "### Terraform plan (staging)"
+            echo '```'
+            sed -n '/Terraform will perform/,$p' plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------ observability
+  # Static checks of monitoring/: the alert rules are unit-tested with promtool,
+  # the dashboard must be valid JSON and the three Helm charts must render with
+  # our values. Needs no cluster. The stack itself is deployed by
+  # scripts/monitoring-deploy.sh (see README).
+  monitoring:
+    name: Monitoring (alert rules, dashboards, charts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The official release, verified against a pinned SHA-256 (the Docker Hub
+      # image used locally would hit anonymous pull limits on shared runners).
+      - name: Install promtool
+        run: |
+          curl -fsSL -o prometheus.tar.gz \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  prometheus.tar.gz" | sha256sum -c -
+          tar -xzf prometheus.tar.gz --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          sudo install promtool /usr/local/bin/promtool
+          promtool --version
+
+      - name: Check alert rules, dashboards and charts
+        run: bash scripts/check-monitoring.sh
+
+  # ------------------------------------------ image build, scan, push (by SHA)
+  image:
+    name: Build, scan & push image
+    needs: [lint, test, dependency-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute image reference
+        id: meta
+        # GHCR requires lowercase names; the tag is the full, immutable commit SHA.
+        # The image is named <repo>/tasks-api, not just <repo>: the package
+        # ghcr.io/lutow/devops_project still belongs to the old repository
+        # (renamed devops_labs) and this repo's token cannot write to it.
+        run: |
+          repo="${GITHUB_REPOSITORY,,}"
+          echo "image=ghcr.io/${repo}/tasks-api:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (load locally for scanning)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.image }}
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Report image HIGH/CRITICAL findings (non-blocking)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.image }}
+          severity: HIGH,CRITICAL
+          format: table
+          exit-code: "0"
+
+      - name: Gate on CRITICAL image findings
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.image }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+        env:
+          TRIVY_SKIP_DB_UPDATE: "true"
+
+      # Pull requests: the image is not pushed to the registry. Hand it to the
+      # deploy job as a short-lived artifact, so every PR is deployed and
+      # smoke-tested before it can be merged.
+      - name: Export image for the PR deployment
+        if: github.event_name == 'pull_request'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: docker save "$IMAGE" | gzip > api-image.tar.gz
+
+      - name: Upload image artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-image
+          path: api-image.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image (never overwrite an existing SHA tag)
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "::warning::$IMAGE already exists in the registry, not overwriting it."
+          else
+            docker push "$IMAGE"
+          fi
+          echo "### Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------- deploy (PR preview / staging)
+  # Ephemeral environment: a kind cluster created by Terraform (infra/) on the
+  # runner, deployed with the same Kustomize overlay and script as locally
+  # (k8s/overlays/staging, scripts/k8s-deploy.sh), smoke-tested, then removed
+  # by terraform destroy, which runs even when a step fails.
+  #   pull request : image from the `image` job artifact (never pushed) -> the
+  #                  PR is deployed and tested before it can be merged
+  #   develop      : image pulled from GHCR by its SHA tag -> staging
+  deploy:
+    name: Deploy to ${{ github.event_name == 'pull_request' && 'PR preview' || 'staging' }} (Kubernetes)
+    # Never apply infrastructure code that failed fmt/validate/plan, nor ship
+    # alert rules whose tests fail.
+    needs: [image, terraform, monitoring]
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'preview' || 'staging' }}
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      # One staging deploy at a time; a new push to a PR cancels its preview.
+      group: deploy-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'staging' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      API_IMAGE: ${{ needs.image.outputs.image }}
+      NAMESPACE: tasks-staging
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The environment itself comes from infra/ (Terraform): kind cluster
+      # tasks-staging + namespaces, Pod Security, quota. Destroyed at the end
+      # of the job, whatever happens.
+      - name: Install kind CLI (for kind load)
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          install_only: true
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      # The workspace is the environment (infra/main.tf): no -var needed.
+      # Outputs are read into variables first: a failing $(...) inside echo
+      # would silently write an empty KUBECONFIG, an assignment stops the step.
+      - name: Create ephemeral environment (terraform apply)
+        id: apply
+        run: |
+          terraform -chdir=infra init -input=false
+          terraform -chdir=infra workspace select -or-create staging
+          terraform -chdir=infra apply -input=false -auto-approve
+          kubeconfig="$(terraform -chdir=infra output -raw kubeconfig_path)"
+          cluster="$(terraform -chdir=infra output -raw cluster_name)"
+          echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"
+          echo "CLUSTER=$cluster" >> "$GITHUB_ENV"
+
+      - name: Get image from the build job (pull request)
+        if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: api-image
+
+      - name: Load image into Docker (pull request)
+        if: github.event_name == 'pull_request'
+        run: gunzip -c api-image.tar.gz | docker load
+
+      - name: Log in to GHCR (staging)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull SHA image from GHCR (staging)
+        if: github.event_name != 'pull_request'
+        run: docker pull "$API_IMAGE"
+
+      # Side-load into the node: the cluster needs no registry credentials and
+      # the pod runs the exact SHA-tagged image. `kind load` can fail with
+      # Docker's containerd image store ("content digest not found"); fall back
+      # to importing a single-platform export on every node (the app pods run
+      # on the workers, not on the control plane).
+      - name: Load SHA image into the cluster
+        run: |
+          if ! kind load docker-image "$API_IMAGE" --name "$CLUSTER"; then
+            echo "::warning::kind load failed, importing the image with ctr"
+            for node in $(kind get nodes --name "$CLUSTER"); do
+              docker save --platform linux/amd64 "$API_IMAGE" \
+                | docker exec -i "$node" \
+                    ctr -n k8s.io images import --digests --snapshotter=overlayfs -
+            done
+          fi
+
+      - name: Generate throwaway DB credentials
+        run: |
+          pw="$(openssl rand -hex 16)"
+          echo "::add-mask::$pw"
+          printf 'POSTGRES_USER=app\nPOSTGRES_PASSWORD=%s\n' "$pw" > k8s/overlays/staging/secrets.env
+
+      - name: Deploy (kubectl apply -k + rollout status)
+        run: |
+          bash scripts/k8s-deploy.sh staging "$API_IMAGE" \
+            "$GITHUB_SHA $(git log -1 --format=%s) (run $GITHUB_RUN_ID)"
+
+      - name: Smoke tests
+        run: |
+          kubectl -n "$NAMESPACE" port-forward svc/tasks-api 8000:80 > /dev/null 2>&1 &
+          for _ in $(seq 30); do
+            curl -fsS http://localhost:8000/health/live > /dev/null 2>&1 && break
+            sleep 1
+          done
+          bash scripts/smoke-test.sh http://localhost:8000 "$GITHUB_SHA"
+
+      - name: Deployment summary
+        run: |
+          {
+            echo "### ${{ github.event_name == 'pull_request' && 'PR preview' || 'Staging' }} (Kubernetes)"
+            echo "Image: \`$API_IMAGE\`"
+            echo '```'
+            kubectl -n "$NAMESPACE" get deploy,sts,pods,svc -o wide
+            kubectl -n "$NAMESPACE" rollout history deployment/tasks-api
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl -n "$NAMESPACE" get all,events --sort-by=.metadata.creationTimestamp || true
+          kubectl -n "$NAMESPACE" describe pods || true
+          kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/part-of=tasks \
+            --all-containers --prefix --tail=200 || true
+
+      # Plain `terraform destroy` prints the plan, and the kind provider does not
+      # mark the cluster's client key as sensitive: it would end up in the public
+      # job log. Save the destroy plan silently, then apply it (apply of a saved
+      # plan does not print it again). Runs whenever apply started, even if it or
+      # a later step failed or the run was cancelled; skipped if apply never ran
+      # (nothing to destroy, and Terraform would not even be initialised).
+      - name: Destroy ephemeral environment (terraform destroy)
+        if: always() && steps.apply.outcome != 'skipped'
+        run: |
+          terraform -chdir=infra plan -destroy -input=false \
+            -out=destroy.tfplan > /dev/null
+          terraform -chdir=infra apply -input=false destroy.tfplan

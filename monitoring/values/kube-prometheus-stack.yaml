@@ -1,0 +1,106 @@
+# kube-prometheus-stack (chart version pinned in scripts/monitoring-deploy.sh):
+# Prometheus Operator, Prometheus, Alertmanager, Grafana, kube-state-metrics,
+# node-exporter. Release "monitoring", namespace "monitoring" (created by
+# Terraform, infra/modules/platform).
+
+# kind runs the control plane components in pods that do not expose their
+# metrics endpoints: scraping them only produces permanently-down targets and
+# alerts that would drown the real ones. Disable the scrapes and their rules.
+kubeEtcd:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+defaultRules:
+  rules:
+    etcd: false
+    kubeControllerManager: false
+    kubeProxy: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+
+prometheus:
+  prometheusSpec:
+    # By default the operator only selects ServiceMonitors / rules labelled
+    # with the Helm release. Select everything instead: the ServiceMonitor and
+    # the PrometheusRule of the Tasks API live in monitoring/ (applied with
+    # kubectl, not by this chart) and need no special label.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    scrapeConfigSelectorNilUsesHelmValues: false
+    retention: 15d
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+    # Metrics survive a Prometheus pod restart (an incident is exactly when
+    # the pod is likely to be restarted).
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+
+alertmanager:
+  alertmanagerSpec:
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 128Mi
+  # Routing: the chart's default keeps Watchdog (an always-firing alert that
+  # proves the pipeline works) and sends everything to a "null" receiver.
+  # Real notifications (Slack, PagerDuty, e-mail) need credentials: they belong
+  # in a Secret, never in this file. See docs/observability.md.
+
+grafana:
+  # No password in Git: scripts/monitoring-deploy.sh creates this Secret with a
+  # random password the first time (keys: admin-user, admin-password).
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  defaultDashboardsTimezone: browser
+  sidecar:
+    datasources:
+      # The dashboards in monitoring/dashboards/ refer to these uids.
+      uid: prometheus
+    dashboards:
+      # Loads every ConfigMap labelled grafana_dashboard=1 (all namespaces).
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+  additionalDataSources:
+    - name: Loki
+      type: loki
+      uid: loki
+      access: proxy
+      url: http://loki.monitoring.svc.cluster.local:3100
+      jsonData:
+        maxLines: 1000
+  # Grafana 12 needs well over 256Mi while it starts (OOMKilled in a loop).
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      memory: 768Mi
+
+kube-state-metrics:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi

@@ -1,0 +1,17 @@
+# Headless Service: stable DNS name "postgres" for the StatefulSet pod.
+# Cluster-internal only, never exposed outside the namespace.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/component: database
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
