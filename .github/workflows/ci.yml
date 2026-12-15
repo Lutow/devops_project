@@ -132,8 +132,12 @@ jobs:
   terraform:
     name: Terraform fmt, validate & plan
     runs-on: ubuntu-latest
+    # A job-level `defaults.run` replaces the workflow-level one instead of
+    # merging with it: `shell: bash` (pipefail) must be repeated here, or a
+    # failing `terraform plan | tee` would leave the step green.
     defaults:
       run:
+        shell: bash
         working-directory: infra
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
