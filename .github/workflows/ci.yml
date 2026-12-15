@@ -2,6 +2,7 @@ name: CI/CD
 
 # Branching model: feature/* --PR--> develop --PR (merge commit)--> main
 #   PR into develop or main : lint, tests, scans, image build + scan (no push)
+#                             + deploy to an ephemeral kind cluster + smoke tests
 #   push to develop         : + push image :<sha> + deploy to staging (kind + Kustomize)
 #   push to main            : + push image :<sha> (production deploy: next iteration)
 on:
@@ -171,6 +172,25 @@ jobs:
         env:
           TRIVY_SKIP_DB_UPDATE: "true"
 
+      # Pull requests: the image is not pushed to the registry. Hand it to the
+      # deploy job as a short-lived artifact, so every PR is deployed and
+      # smoke-tested before it can be merged.
+      - name: Export image for the PR deployment
+        if: github.event_name == 'pull_request'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: docker save "$IMAGE" | gzip > api-image.tar.gz
+
+      - name: Upload image artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-image
+          path: api-image.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
       - name: Log in to GHCR
         if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -192,24 +212,28 @@ jobs:
           echo "### Image" >> "$GITHUB_STEP_SUMMARY"
           echo "\`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
 
-  # ------------------------------------------------------- deploy to staging
-  # Ephemeral Kubernetes staging: a kind cluster on the runner, deployed with
-  # the same Kustomize overlay and script as locally (k8s/overlays/staging,
-  # scripts/k8s-deploy.sh), from the pushed SHA image, then smoke-tested.
-  # The cluster disappears with the runner. R5 will create it with Terraform.
-  deploy-staging:
-    name: Deploy to staging (Kubernetes)
+  # --------------------------------------------- deploy (PR preview / staging)
+  # Ephemeral Kubernetes environment: a kind cluster on the runner, deployed
+  # with the same Kustomize overlay and script as locally (k8s/overlays/staging,
+  # scripts/k8s-deploy.sh), then smoke-tested. The cluster disappears with the
+  # runner. R5 will create it with Terraform.
+  #   pull request : image from the `image` job artifact (never pushed) -> the
+  #                  PR is deployed and tested before it can be merged
+  #   develop      : image pulled from GHCR by its SHA tag -> staging
+  deploy:
+    name: Deploy to ${{ github.event_name == 'pull_request' && 'PR preview' || 'staging' }} (Kubernetes)
     needs: image
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     environment:
-      name: staging
+      name: ${{ github.event_name == 'pull_request' && 'preview' || 'staging' }}
     permissions:
       contents: read
       packages: read
     concurrency:
-      group: deploy-staging
-      cancel-in-progress: false
+      # One staging deploy at a time; a new push to a PR cancels its preview.
+      group: deploy-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'staging' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       API_IMAGE: ${{ needs.image.outputs.image }}
       NAMESPACE: tasks-staging
@@ -224,19 +248,34 @@ jobs:
           cluster_name: staging
           wait: 120s
 
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - name: Get image from the build job (pull request)
+        if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: api-image
+
+      - name: Load image into Docker (pull request)
+        if: github.event_name == 'pull_request'
+        run: gunzip -c api-image.tar.gz | docker load
+
+      - name: Log in to GHCR (staging)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Pull on the runner and side-load into the node: the cluster needs no
-      # registry credentials. The pod still runs the exact SHA-tagged image.
-      # `kind load` can fail with Docker's containerd image store ("content
-      # digest not found"); fall back to importing a single-platform export.
+      - name: Pull SHA image from GHCR (staging)
+        if: github.event_name != 'pull_request'
+        run: docker pull "$API_IMAGE"
+
+      # Side-load into the node: the cluster needs no registry credentials and
+      # the pod runs the exact SHA-tagged image. `kind load` can fail with
+      # Docker's containerd image store ("content digest not found"); fall back
+      # to importing a single-platform export.
       - name: Load SHA image into the cluster
         run: |
-          docker pull "$API_IMAGE"
           if ! kind load docker-image "$API_IMAGE" --name staging; then
             echo "::warning::kind load failed, importing the image with ctr"
             docker save --platform linux/amd64 "$API_IMAGE" \
@@ -267,7 +306,7 @@ jobs:
       - name: Deployment summary
         run: |
           {
-            echo "### Staging (Kubernetes)"
+            echo "### ${{ github.event_name == 'pull_request' && 'PR preview' || 'Staging' }} (Kubernetes)"
             echo "Image: \`$API_IMAGE\`"
             echo '```'
             kubectl -n "$NAMESPACE" get deploy,sts,pods,svc -o wide

@@ -138,14 +138,14 @@ commits so it never diverges from `develop`.
 
 ```
 lint ──────────┐
-test ──────────┼──> image (build → Trivy scan → push :<sha>) ──> deploy-staging
-dependency-scan┘                                               (develop only)
+test ──────────┼──> image (build → Trivy scan → push :<sha>) ──> deploy
+dependency-scan┘     (PR: image passed as an artifact)          (PR preview / staging)
 ```
 
-| Event | lint / test / scans / image build+scan | push image `:<sha>` | deploy staging |
+| Event | lint / test / scans / image build+scan | push image `:<sha>` | deploy + smoke tests |
 |-------|:---:|:---:|:---:|
-| PR into `develop` or `main` | ✅ | | |
-| push to `develop` (merged PR) | ✅ | ✅ | ✅ |
+| PR into `develop` or `main` | ✅ | | ✅ PR preview (image from artifact) |
+| push to `develop` (merged PR) | ✅ | ✅ | ✅ staging (image from GHCR) |
 | push to `main` (release) | ✅ | ✅ | production: next iteration |
 
 | Job | What | Fails the pipeline when |
@@ -153,21 +153,25 @@ dependency-scan┘                                               (develop only)
 | `lint` | Ruff lint (incl. bandit security rules) + format check | any finding |
 | `test` | Pytest + coverage, with a Postgres service container for the integration tests | a test fails or coverage < 80 % |
 | `dependency-scan` | Trivy fs: dependencies, secrets, Dockerfile and Kubernetes manifest misconfig | a CRITICAL finding with a fix available |
-| `image` | Build image, Trivy image scan, push to GHCR tagged with the full commit SHA | a CRITICAL finding with a fix available |
-| `deploy-staging` | Create a kind cluster, load the SHA image, `scripts/k8s-deploy.sh staging`, `scripts/smoke-test.sh` | rollout not complete in 180 s or a smoke test fails |
+| `image` | Build image, Trivy image scan; push to GHCR tagged with the full commit SHA (develop/main) or export it as a 1-day artifact (PR) | a CRITICAL finding with a fix available |
+| `deploy` | Create a kind cluster, load the SHA image, `scripts/k8s-deploy.sh staging`, `scripts/smoke-test.sh` | rollout not complete in 180 s or a smoke test fails |
 
 - HIGH and CRITICAL findings are always printed in the job log (non-blocking
   report step); only fixable CRITICAL findings block.
-- On pull requests (and manual runs on other branches) the image is built and
-  scanned but **not pushed**, and nothing is deployed.
+- On pull requests the image is built and scanned but **never pushed**: it
+  reaches the deploy job as a workflow artifact. A PR that breaks the
+  deployment fails before it can be merged. Manual runs on other branches
+  build and scan only.
 - Image tags are immutable: the pipeline never overwrites an existing SHA tag.
   Images live at `ghcr.io/<owner>/<repo>:<commit-sha>`.
 - All third-party actions are pinned to a commit SHA (mutable tags can be
   hijacked, cf. the March 2026 trivy-action compromise, CVE-2026-33634).
 
-**Staging** is an ephemeral Kubernetes cluster (kind) on the GitHub runner,
-deployed with the same overlay and script as locally, smoke-tested, and gone
-with the runner. The job summary shows the pods and the rollout history.
+**PR preview and staging** are ephemeral Kubernetes clusters (kind) on the
+GitHub runner, deployed with the same overlay and script as locally,
+smoke-tested, and gone with the runner. Each PR gets its own; a new push
+cancels the previous preview. The job summary shows the pods and the rollout
+history.
 
 ## Deploy on Kubernetes
 

@@ -15,7 +15,8 @@ ephemeral environment) and R6 (Prometheus scraping) build on.
 
 - `k8s/` deployable with plain `kubectl apply -k` (Kustomize is built into kubectl).
 - Works on a local **kind** cluster and on a kind cluster inside the GitHub runner.
-- CI deploys every push to `develop` to that cluster, image tagged by commit SHA,
+- CI deploys every pull request (PR preview, image passed as an artifact) and
+  every push to `develop` (staging, image from GHCR) to that cluster, image tagged by commit SHA,
   and smoke-tests it (replaces the current Docker Compose `deploy-staging` job).
 - No secret committed: secret values come from a git-ignored file locally and
   are generated at deploy time in CI.
@@ -114,7 +115,7 @@ image), requests/limits, headless Service `postgres`.
 - Labels `app.kubernetes.io/{name,component,part-of,version}`; `version` = SHA.
 - `/health` already returns the SHA, the smoke test checks it.
 
-**CI (`deploy-staging` job, rewritten).** On push to `develop`:
+**CI (`deploy` job, replaces the Compose `deploy-staging`).** On every PR (image from the `image` job artifact, never pushed) and on push to `develop` (image pulled from GHCR):
 create a kind cluster on the runner (pinned `helm/kind-action` by SHA, pinned
 kind node image) → `docker pull` the SHA image from GHCR and `kind load` it
 (no image pull secret needed in the cluster) → write `secrets.env` →
