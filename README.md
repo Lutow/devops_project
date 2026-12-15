@@ -91,6 +91,17 @@ scripts/generate-traffic.sh http://localhost:8000 300 4    # something to look a
 
 Details, thresholds, and every example query: [docs/observability.md](docs/observability.md).
 
+### Incident handling
+
+- **[Runbook](docs/runbook.md)**: what to do for each alert (high error rate,
+  high latency, API unavailable, database unreachable) and how to roll back a
+  release. Every alert links to its section.
+- **[Incident timeline](docs/incident-timeline.md)** and
+  **[post-mortem](docs/postmortem.md)**: a real fault injected on the cluster
+  (a column renamed by hand in PostgreSQL: `/tasks` fails with 500 while every
+  probe stays green), detected by the `FastBurn` alert after 3 min 13 s and fixed
+  in under 4 min, with the root cause, five whys and dated actions.
+
 ## Run locally
 
 ```bash
@@ -511,4 +522,4 @@ what depends on where it runs (`k8s/overlays/*`). Extending it:
 - [x] Kubernetes deployment (Kustomize, kind, CI staging)
 - [x] Infrastructure as Code (Terraform: kind cluster, namespaces, Pod Security, quotas; ephemeral environment per PR)
 - [x] Observability: Prometheus, Grafana dashboard, SLOs and alerts, Loki logs ([docs/observability.md](docs/observability.md))
-- [ ] Incident simulation and post-mortem
+- [x] Incident simulation and post-mortem ([runbook](docs/runbook.md), [timeline](docs/incident-timeline.md), [post-mortem](docs/postmortem.md))
