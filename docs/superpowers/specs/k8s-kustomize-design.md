@@ -102,7 +102,7 @@ liveness/readiness probes, runs as UID 70 (postgres user in the alpine
 image), requests/limits, headless Service `postgres`.
 
 **Traceability.**
-- Image is always `ghcr.io/<owner>/<repo>:<full-sha>` (locally
+- Image is always `ghcr.io/<owner>/<repo>/tasks-api:<full-sha>` (locally
   `tasks-api:<short-sha>`), never `latest`. `kubectl` has no
   `kustomize edit`, so a script `scripts/k8s-deploy.sh <overlay> <image>
   <change-cause>` writes a git-ignored strategic-merge patch
