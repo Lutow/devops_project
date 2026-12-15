@@ -213,10 +213,17 @@ jobs:
 
       # Pull on the runner and side-load into the node: the cluster needs no
       # registry credentials. The pod still runs the exact SHA-tagged image.
+      # `kind load` can fail with Docker's containerd image store ("content
+      # digest not found"); fall back to importing a single-platform export.
       - name: Load SHA image into the cluster
         run: |
           docker pull "$API_IMAGE"
-          kind load docker-image "$API_IMAGE" --name staging
+          if ! kind load docker-image "$API_IMAGE" --name staging; then
+            echo "::warning::kind load failed, importing the image with ctr"
+            docker save --platform linux/amd64 "$API_IMAGE" \
+              | docker exec -i staging-control-plane \
+                  ctr -n k8s.io images import --digests --snapshotter=overlayfs -
+          fi
 
       - name: Generate throwaway DB credentials
         run: |
