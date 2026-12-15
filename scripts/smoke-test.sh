@@ -37,7 +37,9 @@ curl -fsS "$base_url/tasks/$id" >/dev/null || fail "GET /tasks/$id failed"
 
 echo "==> GET /metrics"
 # Not an exact value: with several replicas each pod has its own counter.
-curl -fsS "$base_url/metrics" | grep -q '^app_tasks_created_total' \
+# Captured first: `curl | grep -q` under pipefail can fail on SIGPIPE.
+metrics="$(curl -fsS "$base_url/metrics")" || fail "GET /metrics failed"
+grep -q '^app_tasks_created_total' <<<"$metrics" \
   || fail "/metrics does not expose app_tasks_created_total"
 
 echo "Smoke tests passed against $base_url"
