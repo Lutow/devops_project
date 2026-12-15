@@ -1,0 +1,95 @@
+# Grafana Alloy (chart version pinned in scripts/monitoring-deploy.sh), release
+# "alloy" in namespace "monitoring": collects the logs of every pod and ships
+# them to Loki. It replaces Promtail, which is end-of-life.
+#
+# One Deployment tails pods through the Kubernetes API (no hostPath, no
+# privileges). Fine for a small cluster; at scale, switch to a DaemonSet that
+# reads /var/log/pods on each node (loki.source.file) or enable Alloy clustering.
+controller:
+  type: deployment
+  replicas: 1
+
+alloy:
+  # Passes the "restricted" Pod Security profile the namespace warns about
+  # (the config reloader sidecar already does by default). 473 is the user
+  # baked into the Alloy image.
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    runAsNonRoot: true
+    runAsUser: 473
+    runAsGroup: 473
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+  configMap:
+    create: true
+    content: |
+      // Every pod of the cluster...
+      discovery.kubernetes "pods" {
+        role = "pod"
+      }
+
+      // ...labelled with low-cardinality labels only (namespace, pod,
+      // container, app). Everything else stays in the log line and is queried
+      // with `| json` at read time.
+      discovery.relabel "pods" {
+        targets = discovery.kubernetes.pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+        // app = app.kubernetes.io/name, else the legacy "app" label.
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app"]
+          target_label  = "app"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+          regex         = "(.+)"
+          target_label  = "app"
+        }
+      }
+
+      loki.source.kubernetes "pods" {
+        targets    = discovery.relabel.pods.output
+        forward_to = [loki.process.tasks_api.receiver]
+      }
+
+      // The Tasks API logs one JSON object per line: promote the level to a
+      // label (5 values) so errors can be selected without parsing every line.
+      loki.process "tasks_api" {
+        stage.match {
+          selector = "{app=\"tasks-api\"}"
+
+          stage.json {
+            expressions = { level = "level" }
+          }
+          stage.labels {
+            values = { level = "" }
+          }
+        }
+
+        forward_to = [loki.write.loki.receiver]
+      }
+
+      loki.write "loki" {
+        endpoint {
+          url = "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push"
+        }
+      }

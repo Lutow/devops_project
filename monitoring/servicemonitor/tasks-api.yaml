@@ -1,0 +1,29 @@
+# Tells Prometheus to scrape /metrics of every pod behind a Service labelled
+# app.kubernetes.io/name=tasks-api, in any namespace (tasks-local,
+# tasks-staging, ...). The Prometheus Operator turns it into scrape targets.
+#
+# It lives here and not in k8s/base on purpose: the ServiceMonitor CRD only
+# exists once kube-prometheus-stack is installed, and the app must deploy on
+# clusters without it (CI preview, a bare kind cluster).
+#
+# The pod annotations prometheus.io/* in k8s/base/api-deployment.yaml are not
+# read by the Operator; they only help anyone running a plain Prometheus.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: tasks-api
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: tasks-api
+    app.kubernetes.io/part-of: tasks
+spec:
+  namespaceSelector:
+    any: true
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tasks-api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s

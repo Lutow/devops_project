@@ -1,0 +1,71 @@
+# Grafana Loki (chart version pinned in scripts/monitoring-deploy.sh), release
+# "loki" in namespace "monitoring": one pod, filesystem storage on a PVC.
+# Enough for a demo or a small team; a production setup would use object
+# storage (S3, GCS) and the simple-scalable mode, see docs/observability.md.
+deploymentMode: SingleBinary
+
+loki:
+  # Single tenant: no X-Scope-OrgID header needed by Alloy or Grafana.
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  # The chart's pod security context is merged with this key: the namespace
+  # warns about pods without a seccomp profile.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  storage:
+    type: filesystem
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  limits_config:
+    # Logs are kept 7 days (the compactor enforces it).
+    retention_period: 168h
+    allow_structured_metadata: true
+  compactor:
+    retention_enabled: true
+    delete_request_store: filesystem
+  # Not needed for a single node.
+  pattern_ingester:
+    enabled: false
+
+singleBinary:
+  replicas: 1
+  persistence:
+    enabled: true
+    size: 5Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 768Mi
+
+# The simple-scalable components are replaced by the single binary.
+read:
+  replicas: 0
+write:
+  replicas: 0
+backend:
+  replicas: 0
+
+# Extras that only make sense on a bigger deployment.
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+gateway:
+  enabled: false
+minio:
+  enabled: false
+lokiCanary:
+  enabled: false
+test:
+  enabled: false

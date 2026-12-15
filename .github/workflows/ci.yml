@@ -2,7 +2,7 @@ name: CI/CD
 
 # Branching model: feature/* --PR--> develop --PR (merge commit)--> main
 #   PR into develop or main : lint, tests, scans, terraform fmt/validate/plan,
-#                             image build + scan (no push)
+#                             monitoring rule tests, image build + scan (no push)
 #                             + terraform apply (ephemeral kind cluster), deploy,
 #                               smoke tests, terraform destroy
 #   push to develop         : + push image :<sha> + deploy to staging (kind + Kustomize)
@@ -33,6 +33,9 @@ env:
   PYTHON_VERSION: "3.12"
   TRIVY_VERSION: "v0.77.0"
   TERRAFORM_VERSION: "1.17.3"
+  # Same Prometheus as kube-prometheus-stack (promtool checks the alert rules);
+  # keep in sync with PROMTOOL_IMAGE in scripts/check-monitoring.sh.
+  PROMETHEUS_VERSION: "3.17.0"
   PUBLISH: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
 
 jobs:
@@ -168,6 +171,31 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # ------------------------------------------------------------ observability
+  # Static checks of monitoring/: the alert rules are unit-tested with promtool,
+  # the dashboard must be valid JSON and the three Helm charts must render with
+  # our values. Needs no cluster. The stack itself is deployed by
+  # scripts/monitoring-deploy.sh (see README).
+  monitoring:
+    name: Monitoring (alert rules, dashboards, charts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The official release, verified against a pinned SHA-256 (the Docker Hub
+      # image used locally would hit anonymous pull limits on shared runners).
+      - name: Install promtool
+        run: |
+          curl -fsSL -o prometheus.tar.gz \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  prometheus.tar.gz" | sha256sum -c -
+          tar -xzf prometheus.tar.gz --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          sudo install promtool /usr/local/bin/promtool
+          promtool --version
+
+      - name: Check alert rules, dashboards and charts
+        run: bash scripts/check-monitoring.sh
+
   # ------------------------------------------ image build, scan, push (by SHA)
   image:
     name: Build, scan & push image
@@ -277,8 +305,9 @@ jobs:
   #   develop      : image pulled from GHCR by its SHA tag -> staging
   deploy:
     name: Deploy to ${{ github.event_name == 'pull_request' && 'PR preview' || 'staging' }} (Kubernetes)
-    # Never apply infrastructure code that failed fmt/validate/plan.
-    needs: [image, terraform]
+    # Never apply infrastructure code that failed fmt/validate/plan, nor ship
+    # alert rules whose tests fail.
+    needs: [image, terraform, monitoring]
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     environment:

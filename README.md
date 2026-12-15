@@ -10,6 +10,7 @@ monitoring and incident handling.
 |-----------|------|------|
 | `api` | Python 3.12, FastAPI, SQLAlchemy | REST API, `/health`, `/metrics` |
 | `db`  | PostgreSQL 17 (container) | Persistence |
+| `monitoring` | Prometheus, Alertmanager, Grafana, Loki, Alloy (Helm) | Metrics, SLO dashboard, alerts, centralized logs |
 
 On Kubernetes (namespace `tasks-<env>`):
 
@@ -22,6 +23,14 @@ On Kubernetes (namespace `tasks-<env>`):
                Service postgres (headless :5432)
                          │
                   Pod postgres-0  ── PVC data-postgres-0 (1Gi)   StatefulSet
+```
+
+and, next to it, in namespace `monitoring` (see [Monitoring](#monitoring)):
+
+```
+  tasks-api pods ──/metrics──> Prometheus ──rules──> Alertmanager
+        │                          └────────> Grafana <──── Loki <── Alloy
+        └──── stdout (JSON logs) ───────────────────────────────────┘
 ```
 
 ## Endpoints
@@ -59,6 +68,28 @@ requests are logged at DEBUG to avoid probe noise.
 | `app_info` | gauge | `version` (commit SHA) |
 
 Plus default Python process metrics.
+
+### Monitoring
+
+Prometheus, Alertmanager, Grafana, Loki and Alloy, deployed by one script on any
+cluster that runs the app (after the Terraform and Kubernetes steps below):
+
+```bash
+export KUBECONFIG=$(terraform -chdir=infra output -raw kubeconfig_path)
+scripts/monitoring-deploy.sh                    # ~5 min, idempotent
+kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80
+kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d   # user: admin
+scripts/generate-traffic.sh http://localhost:8000 300 4    # something to look at
+```
+
+- **Dashboard** *Tasks API: service overview*: SLI and error budget, traffic,
+  latency, pods, logs.
+- **SLOs**: 99.5 % of requests not 5xx and 95 % under 500 ms, over 30 days.
+- **Alerts** (symptom-based, unit-tested with `promtool` in CI): error budget
+  fast and slow burn, p95 latency, no available replica, database unreachable.
+- **Logs** in Loki, with the LogQL queries to find failed or slow requests.
+
+Details, thresholds, and every example query: [docs/observability.md](docs/observability.md).
 
 ## Run locally
 
@@ -138,14 +169,16 @@ commits so it never diverges from `develop`.
 
 ```
 lint ───────────┐
-test ───────────┤
-dependency-scan ┼──> image (build → Trivy scan → push :<sha>) ──┐
-                │     (PR: image passed as an artifact)          ├──> deploy
-terraform ──────┴────────────────────────────────────────────────┘   (PR preview / staging)
-(fmt, validate, plan)        terraform apply → deploy → smoke tests → terraform destroy
+test ───────────┼──> image (build → Trivy scan → push :<sha>) ──┐
+dependency-scan ┘     (PR: image passed as an artifact)          │
+terraform ───────────────────────────────────────────────────────┼──> deploy
+(fmt, validate, plan)                                            │   (PR preview / staging)
+monitoring ──────────────────────────────────────────────────────┘
+(alert rule tests, dashboard, charts)
+                     deploy = terraform apply → deploy → smoke tests → terraform destroy
 ```
 
-| Event | lint / test / scans / terraform plan / image build+scan | push image `:<sha>` | ephemeral env: apply, deploy, smoke tests, destroy |
+| Event | lint / test / scans / terraform plan / monitoring checks / image build+scan | push image `:<sha>` | ephemeral env: apply, deploy, smoke tests, destroy |
 |-------|:---:|:---:|:---:|
 | PR into `develop` or `main` | ✅ | | ✅ PR preview (image from artifact) |
 | push to `develop` (merged PR) | ✅ | ✅ | ✅ staging (image from GHCR) |
@@ -157,6 +190,7 @@ terraform ──────┴────────────────�
 | `test` | Pytest + coverage, with a Postgres service container for the integration tests | a test fails or coverage < 80 % |
 | `dependency-scan` | Trivy fs: dependencies, secrets, Dockerfile, Kubernetes and Terraform misconfig | a CRITICAL finding with a fix available |
 | `terraform` | `terraform fmt -check`, `init`, `validate`, `plan` of the staging environment (plan in the job summary) | unformatted code, invalid configuration or plan error |
+| `monitoring` | `promtool check` and 14 unit tests of the alert rules, dashboard JSON validity, the three Helm charts render with `monitoring/values/` (`scripts/check-monitoring.sh`) | a rule test fails, invalid rule, dashboard or chart |
 | `image` | Build image, Trivy image scan; push to GHCR tagged with the full commit SHA (develop/main) or export it as a 1-day artifact (PR) | a CRITICAL finding with a fix available |
 | `deploy` | `terraform apply` (kind cluster + namespaces), load the SHA image, `scripts/k8s-deploy.sh staging`, `scripts/smoke-test.sh`, then **always** `terraform destroy` | apply fails, rollout not complete in 180 s or a smoke test fails |
 
@@ -433,6 +467,8 @@ scripts/k8s-deploy.sh local tasks-api:$sha "password rotation"
 ```bash
 # the app and its data only (namespace, quota and limits stay):
 kubectl -n tasks-local delete deploy,sts,svc,pdb,cm,secret,pvc -l app.kubernetes.io/part-of=tasks
+# the monitoring stack only (the volumes of Prometheus and Loki stay):
+kubectl delete -k monitoring && helm -n monitoring uninstall alloy loki monitoring
 # the whole environment (cluster included):
 terraform -chdir=infra destroy
 ```
@@ -474,5 +510,5 @@ what depends on where it runs (`k8s/overlays/*`). Extending it:
 - [x] Multi-stage Dockerfile, pinned base images, hash-locked dependencies
 - [x] Kubernetes deployment (Kustomize, kind, CI staging)
 - [x] Infrastructure as Code (Terraform: kind cluster, namespaces, Pod Security, quotas; ephemeral environment per PR)
-- [ ] Prometheus + Grafana dashboards and alerts
+- [x] Observability: Prometheus, Grafana dashboard, SLOs and alerts, Loki logs ([docs/observability.md](docs/observability.md))
 - [ ] Incident simulation and post-mortem
