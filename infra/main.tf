@@ -24,8 +24,11 @@ module "cluster" {
   name         = local.name
   node_image   = var.node_image
   worker_count = var.worker_count
-  # Git-ignored. Applying never edits ~/.kube/config behind your back.
-  kubeconfig_path = abspath("${path.root}/kubeconfig-${var.environment}.yaml")
+  # Git-ignored; applying never edits ~/.kube/config behind your back.
+  # Relative to infra/ (Terraform's working directory, also with -chdir):
+  # an absolute path would be stored in the state, and any other spelling of
+  # it (case on Windows, moved folder) would force replacing the cluster.
+  kubeconfig_path = "kubeconfig-${var.environment}.yaml"
 }
 
 module "platform" {

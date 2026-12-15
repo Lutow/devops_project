@@ -5,7 +5,7 @@ output "cluster_name" {
 
 output "kubeconfig_path" {
   description = "Kubeconfig of the cluster: export KUBECONFIG=<this>."
-  value       = module.cluster.kubeconfig_path
+  value       = abspath(module.cluster.kubeconfig_path)
 }
 
 output "kube_context" {
@@ -31,7 +31,7 @@ output "monitoring_namespace" {
 output "next_steps" {
   description = "Commands to deploy the app on this environment (Git Bash / Linux / macOS)."
   value       = <<-EOT
-    export KUBECONFIG=${module.cluster.kubeconfig_path}
+    export KUBECONFIG=${abspath(module.cluster.kubeconfig_path)}
     sha=$(git rev-parse --short HEAD)
     docker build --build-arg APP_VERSION=$sha -t tasks-api:$sha .
     kind load docker-image tasks-api:$sha --name ${module.cluster.name}
