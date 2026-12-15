@@ -58,8 +58,20 @@ def wait_for_db(retries: int, delay_s: float) -> None:
             time.sleep(delay_s)
 
 
-def init_db() -> None:
+SCHEMA_LOCK_ID = 7_310_001  # arbitrary, app-wide advisory lock key
+
+
+def init_db(bind: Engine | None = None) -> None:
+    """Create missing tables. Safe when several replicas start at once."""
     # Import models so they are registered on Base.metadata.
     from app import models  # noqa: F401
 
-    Base.metadata.create_all(bind=engine)
+    with (bind or engine).begin() as conn:
+        if conn.dialect.name == "postgresql":
+            # Replicas starting together would race on CREATE TABLE and the
+            # loser would crash (UniqueViolation). Serialize schema creation;
+            # the lock is released when this transaction commits.
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"), {"key": SCHEMA_LOCK_ID}
+            )
+        Base.metadata.create_all(bind=conn)
