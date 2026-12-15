@@ -10,7 +10,8 @@
 set -euo pipefail
 
 # Same Prometheus version as the chart (kube-prometheus-stack 96.2.2), pinned
-# by digest. Docker is the only requirement: promtool is not installed locally.
+# by digest. Without a local promtool, Docker is the only requirement. Keep in
+# sync with PROMETHEUS_VERSION in .github/workflows/ci.yml.
 PROMTOOL_IMAGE="prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,13 +38,19 @@ head -n 1 "$work/rules.yml" | grep -q '^groups:' \
   || fail "$rules_manifest: 'spec:' must be the last key and start with 'groups:'"
 cp monitoring/alerts/tests/*.test.yaml "$work/"
 
-# Docker Desktop cannot see Git Bash's /tmp: give it the Windows path there
-# (cygpath exists only in Git Bash / MSYS). MSYS_NO_PATHCONV keeps /work intact.
-mount_dir="$(cygpath -m "$work" 2> /dev/null || echo "$work")"
-promtool() {
-  MSYS_NO_PATHCONV=1 docker run --rm --entrypoint promtool \
-    -v "$mount_dir:/work" -w /work "$PROMTOOL_IMAGE" "$@"
-}
+# A promtool on the PATH is used as is (CI installs the pinned release);
+# otherwise run it from the pinned image.
+if command -v promtool > /dev/null 2>&1; then
+  promtool() { (cd "$work" && command promtool "$@"); }
+else
+  # Docker Desktop cannot see Git Bash's /tmp: give it the Windows path there
+  # (cygpath exists only in Git Bash / MSYS). MSYS_NO_PATHCONV keeps /work intact.
+  mount_dir="$(cygpath -m "$work" 2> /dev/null || echo "$work")"
+  promtool() {
+    MSYS_NO_PATHCONV=1 docker run --rm --entrypoint promtool \
+      -v "$mount_dir:/work" -w /work "$PROMTOOL_IMAGE" "$@"
+  }
+fi
 promtool check rules rules.yml
 for t in "$work"/*.test.yaml; do
   promtool test rules "$(basename "$t")"
