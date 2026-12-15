@@ -122,8 +122,12 @@ spec:
             description: "The tasks-api Deployment in {{ $labels.namespace }} has had zero available (Ready) replicas for 1 minute: every request fails. The readiness probe checks the database, so a database outage ends up here."
             runbook_url: "https://github.com/Lutow/devops_project/blob/main/docs/runbook.md#api-unavailable"
 
-        # Leading indicator of the previous alert. max: only when EVERY pod has
-        # lost the database (one pod with a local network problem is not it).
+        # Names the likely cause of the previous alert, it does not precede it:
+        # in a drill (PostgreSQL stopped) TasksAPIUnavailable fired after 107 s
+        # and this one after 169 s (its 2 m `for` starts once the pods are
+        # already unready and app_database_up only refreshes on probes).
+        # max: only when EVERY pod has lost the database (one pod with a local
+        # network problem is not it).
         - alert: TasksDatabaseUnreachable
           expr: max by (namespace) (app_database_up{job="tasks-api"}) == 0
           for: 2m
