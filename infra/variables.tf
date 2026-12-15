@@ -1,13 +1,3 @@
-variable "environment" {
-  description = "Environment name. Names the cluster and the app namespace (tasks-<environment>), matching the Kustomize overlay k8s/overlays/<environment>."
-  type        = string
-
-  validation {
-    condition     = contains(["local", "staging"], var.environment)
-    error_message = "environment must be \"local\" or \"staging\" (one Kustomize overlay each)."
-  }
-}
-
 variable "worker_count" {
   description = "Number of kind worker nodes next to the control plane. 2 lets the API replicas spread over nodes."
   type        = number

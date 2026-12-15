@@ -211,10 +211,12 @@ What `terraform apply` creates for an environment `<env>`:
 
 | Name | Default | Description |
 |---|---|---|
-| `environment` | (required) | `local` or `staging`; must equal the Terraform workspace |
 | `worker_count` | `2` | kind worker nodes (0–3) |
 | `node_image` | `kindest/node:v1.37.0@sha256:…` | Kubernetes version of the cluster |
 | `app_quota` | see above | ResourceQuota values (object, every field optional) |
+
+There is no `environment` variable: the environment is the Terraform
+workspace (`local` or `staging`), see below.
 
 **Outputs**: `cluster_name`, `kubeconfig_path`, `kube_context`,
 `api_endpoint`, `app_namespace`, `monitoring_namespace`, `next_steps` (the
@@ -229,17 +231,20 @@ commands to build, load and deploy the app on that environment).
 ```bash
 cd infra
 terraform init
-terraform workspace select -or-create local     # one workspace (= one state) per environment
-terraform apply -var environment=local          # ~1 min: cluster + namespaces + guardrails
-terraform output next_steps
+terraform workspace select -or-create local   # the workspace is the environment
+terraform apply                               # ~1 min: cluster + namespaces + guardrails
+terraform output -raw next_steps
 cd ..
 
-terraform -chdir=infra destroy -var environment=local   # removes the cluster and everything in it
+terraform -chdir=infra destroy   # removes the cluster and everything in it
 ```
 
-The workspace must match `environment`: a precondition stops `plan` /
-`apply` otherwise. This prevents applying `staging` on top of the `local`
-state, which would destroy the local cluster to replace it.
+The workspace **is** the environment: it names the cluster
+(`tasks-<workspace>`), the namespace and the kubeconfig, and each workspace
+has its own state. Applying `staging` on top of the `local` state (which
+would replace the local cluster), or destroying one environment from
+another's state, cannot happen. Any workspace other than `local` or
+`staging` (`default` included) is refused at `plan` / `apply`.
 
 **Changing the cluster itself** (`worker_count`, `node_image`): kind cannot
 resize a cluster, so Terraform replaces it. The `kubernetes` provider is
@@ -248,8 +253,8 @@ can no longer read the namespaces (`Failed to read namespace`), even for a
 `destroy`. Recreate the environment in two steps:
 
 ```bash
-terraform -chdir=infra destroy -refresh=false -var environment=local
-terraform -chdir=infra apply -var environment=local -var worker_count=3
+terraform -chdir=infra destroy -refresh=false
+terraform -chdir=infra apply -var worker_count=3
 ```
 
 If the cluster was deleted outside Terraform (`kind delete cluster`, Docker
@@ -284,9 +289,10 @@ throwaway kind cluster on one machine, so there is nothing to share or lock.
 ### Ephemeral environments in CI
 
 Every pull request and every push to `develop` gets its own environment in
-the `deploy` job: `terraform apply -var environment=staging` on the runner,
-deploy the image built for that commit, smoke tests, then
-`terraform destroy`, which runs even when a step failed. The destroy plan is
+the `deploy` job: `terraform apply` in the `staging` workspace on the runner,
+deploy the image built for that commit, smoke tests, then `terraform destroy`,
+which runs as soon as `apply` has started, even when a step failed or the run
+was cancelled. The destroy plan is
 saved without being printed, then applied: the kind provider does not mark
 the cluster's client key as sensitive, and a printed plan would put it in the
 public job log. The `terraform` job
@@ -324,7 +330,7 @@ the commands from Git Bash.
 # 1. infrastructure (once)
 terraform -chdir=infra init
 terraform -chdir=infra workspace select -or-create local
-terraform -chdir=infra apply -var environment=local
+terraform -chdir=infra apply
 export KUBECONFIG=$(terraform -chdir=infra output -raw kubeconfig_path)
 
 # 2. database credentials (once)
@@ -428,7 +434,7 @@ scripts/k8s-deploy.sh local tasks-api:$sha "password rotation"
 # the app and its data only (namespace, quota and limits stay):
 kubectl -n tasks-local delete deploy,sts,svc,pdb,cm,secret,pvc -l app.kubernetes.io/part-of=tasks
 # the whole environment (cluster included):
-terraform -chdir=infra destroy -var environment=local
+terraform -chdir=infra destroy
 ```
 
 ## Hybrid / multi-cloud

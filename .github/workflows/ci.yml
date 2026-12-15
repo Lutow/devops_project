@@ -156,7 +156,7 @@ jobs:
 
       - name: terraform plan (staging)
         run: |
-          terraform plan -input=false -no-color -var environment=staging | tee plan.txt
+          terraform plan -input=false -no-color | tee plan.txt
           {
             echo "### Terraform plan (staging)"
             echo '```'
@@ -306,13 +306,19 @@ jobs:
           terraform_version: ${{ env.TERRAFORM_VERSION }}
           terraform_wrapper: false
 
+      # The workspace is the environment (infra/main.tf): no -var needed.
+      # Outputs are read into variables first: a failing $(...) inside echo
+      # would silently write an empty KUBECONFIG, an assignment stops the step.
       - name: Create ephemeral environment (terraform apply)
+        id: apply
         run: |
           terraform -chdir=infra init -input=false
           terraform -chdir=infra workspace select -or-create staging
-          terraform -chdir=infra apply -input=false -auto-approve -var environment=staging
-          echo "KUBECONFIG=$(terraform -chdir=infra output -raw kubeconfig_path)" >> "$GITHUB_ENV"
-          echo "CLUSTER=$(terraform -chdir=infra output -raw cluster_name)" >> "$GITHUB_ENV"
+          terraform -chdir=infra apply -input=false -auto-approve
+          kubeconfig="$(terraform -chdir=infra output -raw kubeconfig_path)"
+          cluster="$(terraform -chdir=infra output -raw cluster_name)"
+          echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"
+          echo "CLUSTER=$cluster" >> "$GITHUB_ENV"
 
       - name: Get image from the build job (pull request)
         if: github.event_name == 'pull_request'
@@ -394,10 +400,12 @@ jobs:
       # Plain `terraform destroy` prints the plan, and the kind provider does not
       # mark the cluster's client key as sensitive: it would end up in the public
       # job log. Save the destroy plan silently, then apply it (apply of a saved
-      # plan does not print it again).
+      # plan does not print it again). Runs whenever apply started, even if it or
+      # a later step failed or the run was cancelled; skipped if apply never ran
+      # (nothing to destroy, and Terraform would not even be initialised).
       - name: Destroy ephemeral environment (terraform destroy)
-        if: always()
+        if: always() && steps.apply.outcome != 'skipped'
         run: |
-          terraform -chdir=infra plan -destroy -input=false -var environment=staging \
+          terraform -chdir=infra plan -destroy -input=false \
             -out=destroy.tfplan > /dev/null
           terraform -chdir=infra apply -input=false destroy.tfplan

@@ -15,7 +15,7 @@ runs on kind (Kubernetes in Docker), locally and on GitHub runners.
 
 - `terraform apply` in `infra/` gives a ready cluster (kind) with the app and
   monitoring namespaces and their guardrails; `terraform destroy` removes it all.
-- Same code locally (`environment = "local"`) and in CI (`environment = "staging"`).
+- Same code locally (workspace `local`) and in CI (workspace `staging`).
 - CI: a `terraform` job runs `fmt -check`, `validate`, `plan` on every PR and push.
 - CI: the `deploy` job creates its cluster with `terraform apply` instead of
   `helm/kind-action`, deploys and smoke-tests the app, then **always** runs
@@ -55,7 +55,7 @@ Platform: kind via the `tehcyx/kind` provider (embeds kind v0.33.0, same as toda
 infra/
 ├── versions.tf            # terraform >= 1.17, providers pinned (~>), lock file committed
 ├── providers.tf           # kind; kubernetes configured from module.cluster outputs
-├── variables.tf           # environment, worker_count, node_image, app_quota
+├── variables.tf           # worker_count, node_image, app_quota
 ├── main.tf                # module "cluster" + module "platform"
 ├── outputs.tf
 ├── .terraform.lock.hcl    # hashes for linux_amd64, windows_amd64, darwin_arm64
@@ -67,9 +67,10 @@ infra/
 ## Key design decisions
 
 **Variables.**
-- `environment` (string, validated: `local` | `staging`): names everything.
-  Cluster `tasks-<environment>`, app namespace `tasks-<environment>` (matches
-  the overlays' namespaces).
+- No `environment` variable: the environment is the Terraform workspace
+  (`local` | `staging`, see Workspaces). It names everything: cluster
+  `tasks-<environment>`, app namespace `tasks-<environment>` (matches the
+  overlays' namespaces).
 - `worker_count` (number, default 2, 0–3): 1 control-plane + N workers, so the
   API replicas' anti-affinity and the PDB are meaningful.
 - `node_image` (string, default `kindest/node:v1.37.0@sha256:a1ed56cf…`, pinned
@@ -100,9 +101,14 @@ Outputs: `name`, `endpoint`, `kubeconfig_path`, `context_name`, credentials
 `app_namespace`, `monitoring_namespace`, `api_endpoint`, and `next_steps`
 (the exact commands to load the image and deploy).
 
-**Workspaces.** One Terraform workspace per environment (separate states);
-a `terraform_data` precondition requires `terraform.workspace == var.environment`,
-so applying `staging` can never replace the `local` cluster on the same machine.
+**Workspaces.** One Terraform workspace per environment (separate states), and
+the workspace *is* the environment (`local.environment = terraform.workspace`).
+A first version took `-var environment` and checked it against the workspace
+with a precondition, but preconditions and variable validations are skipped by
+`destroy`: `destroy -var environment=staging` from the `local` workspace
+destroyed the local cluster. With no variable, a mismatch cannot be expressed.
+A `terraform_data` precondition refuses any workspace other than `local` or
+`staging` (`default` included).
 CI runs `terraform workspace select -or-create staging`.
 
 **State.** Local backend, documented: `infra/terraform.tfstate.d/<env>/` (git-ignored,
@@ -118,20 +124,22 @@ script also works on a cluster made without Terraform.
 **CI.**
 - New job `terraform` (PR + push, parallel to lint/test): `hashicorp/setup-terraform`
   pinned by SHA, Terraform 1.17.x, `fmt -check -recursive`, `init`,
-  `validate`, `plan -var environment=staging` (plan in the job summary).
+  `validate`, `plan` in the `staging` workspace (plan in the job summary).
   Fails the pipeline on any error. Trivy's existing fs misconfig scan also
   covers `infra/`.
-- `deploy` job: `setup-terraform` → `terraform init` + `apply -auto-approve
-  -var environment=staging` (replaces `helm/kind-action`) → `KUBECONFIG` from
+- `deploy` job: `setup-terraform` → `terraform init` + `apply -auto-approve`
+  in the `staging` workspace (replaces `helm/kind-action`) → `KUBECONFIG` from
   the output → load image with the `kind` CLI (installed by the pinned
   `helm/kind-action` with `install_only: true`, kind v0.33.0) → deploy
-  → smoke tests → summary → **`terraform destroy` with `if: always()`**.
+  → smoke tests → summary → **`terraform destroy` whenever apply started** (`if: always() &&
+  steps.apply.outcome != 'skipped'`, from a saved plan so the client key is not
+  printed).
   The `deploy` job needs the `terraform` job (no apply of unvalidated code).
 
-**Local workflow (README).** `cd infra && terraform init && terraform apply
--var environment=local`, then the existing build / `kind load` / deploy
+**Local workflow (README).** `cd infra && terraform init && terraform workspace select
+-or-create local && terraform apply`, then the existing build / `kind load` / deploy
 commands with cluster `tasks-local` and `KUBECONFIG=infra/kubeconfig-local.yaml`;
-`terraform destroy -var environment=local` to remove everything.
+`terraform destroy` to remove everything.
 
 ## Left to the builder
 
