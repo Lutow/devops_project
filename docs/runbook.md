@@ -3,8 +3,11 @@
 What to do when an alert fires or the API misbehaves. Each section matches an
 alert (its `runbook_url` points here, see
 [`monitoring/alerts/tasks-api-rules.yaml`](../monitoring/alerts/tasks-api-rules.yaml)),
-and every command was run against the local kind cluster. The thresholds and
-the SLOs behind the alerts are explained in [observability.md](observability.md);
+and the diagnosis queries, the rollback, the scaling and the fix of the real
+incident were run against the local kind cluster. The failure modes that were
+not reproduced (image pull error, unschedulable pod, damaged volume) rely on
+standard `kubectl` behaviour. The thresholds and the SLOs behind the alerts are
+explained in [observability.md](observability.md);
 a real incident handled with this runbook is written up in
 [incident-timeline.md](incident-timeline.md) and [postmortem.md](postmortem.md).
 
